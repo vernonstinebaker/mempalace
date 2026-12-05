@@ -232,7 +232,7 @@ mempalace-mcp --help     # list subcommands (or -h / -help)
 # sudo cp target/release/mempalace-mcp /usr/local/bin/
 ```
 
-Prefer `make install` over a symlink: some clients hold `~/bin/mempalace-mcp` open, and a symlink to a stale `target/release` (or a Cursor `CARGO_TARGET_DIR` cache) will keep serving an old binary. Restart any MCP client after install so it execs the new file. Native target is `aarch64-macos` (vdsmini); do not copy this Mach-O to RISC-V or Android.
+Prefer `make install` over a symlink: some clients hold `~/bin/mempalace-mcp` open, and a symlink to a stale `target/release` (or a Cursor `CARGO_TARGET_DIR` cache) will keep serving an old binary. Restart any MCP client after install so it execs the new file. Native target is `aarch64-macos` (Apple Silicon); do not copy this Mach-O to RISC-V or Android.
 
 ### First Run
 ```sh
@@ -286,56 +286,6 @@ mempalace bulk_replace --find "OldProject" --replace "NewProject" --wing project
 mempalace reindex
 ```
 
-## 📜 License
+## License and support
 
-MIT License
-
-Copyright (c) 2026 MemPalace Contributors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-## 🙏 Inspiration & Credits
-
-- Core memory model, AAAK format, wing/room/drawer metaphor, knowledge graph → [milla-jovovich/mempalace](https://github.com/milla-jovovich/mempalace)
-- Embedding model → sentence-transformers/all-MiniLM-L6-v2 (ONNX conversion)
-- Hybrid retrieval design → academic literature on RRF (Cormack et al. 2009, Cormack & Clarke 2010)
-- MCP specification → [modelcontextprotocol.io](https://modelcontextprotocol.io)
-
-## 🧪 Testing
-
-```sh
-cargo test --release          # 281 tests as of v3.1.0 / PLAN phases 15–27
-cargo fmt -- --check
-cargo clippy --release -- -D warnings
-python bench/locomo_rust.py   # synthetic LoCoMo harness (pass --data for official JSON)
-```
-- Rust/sqlite-vec integration → [asg017/sqlite-vec](https://github.com/asg017/sqlite-vec)
-- Pure-Rust ONNX → [github.com/pelotom/ tract](https://github.com/pelotom/tract)
-- Benchmark methodology → [LongMemEval](https://github.com/xiaowu0162/LongMemEval)
-- Implementation → Developed with AI assistance using OpenCode and various LLMs for code generation, cross-checking, and refinement
-
-## 🤝 Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for details on:
-- Reporting bugs
-- Suggesting features
-- Submitting pull requests
-- Code style and testing guidelines
-
-We welcome contributions from the community!
+This project is licensed under the MIT License (see LICENSE). The software is provided "as is", without warranty of any kind, including merchantability or fitness for a particular purpose. There is no guarantee of ongoing development, maintenance, or support.
