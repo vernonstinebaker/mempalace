@@ -79,14 +79,15 @@ mempalace import-palace /path/to/old/palace.db
 ```
 Migrates drawers and triples from any compatible MemPalace SQLite database (original Python or Rust version).
 
-### ✅ Import Agent Sessions (OpenCode, Codex, Grok Build, Zcode)
+### ✅ Import Agent Sessions (OpenCode, Codex, Grok Build, Zcode, Antigravity)
 ```sh
 mempalace index-sessions                    # auto: import from every store found
 mempalace index-sessions --source codex     # only one source
+mempalace index-sessions --source antigravity
 mempalace index-sessions --db /custom/path/to/opencode.db   # path override (opencode/zcode)
 ```
 Sources and their default locations (env-overridable via `MEMPALACE_OPENCODE_DB`,
-`MEMPALACE_CODEX_HOME`, `MEMPALACE_GROK_HOME`, `MEMPALACE_ZCODE_DB`):
+`MEMPALACE_CODEX_HOME`, `MEMPALACE_GROK_HOME`, `MEMPALACE_ZCODE_DB`, `MEMPALACE_ANTIGRAVITY_HOME`):
 
 | Source | Store | Wing / stable ID |
 |--------|-------|------------------|
@@ -94,12 +95,13 @@ Sources and their default locations (env-overridable via `MEMPALACE_OPENCODE_DB`
 | Codex | `~/.codex/sessions/**/*.jsonl` + `session_index.jsonl` | `codex` / `codex_{id}` |
 | Grok Build | `~/.grok/sessions/<cwd>/<uuid>/` | `grok` / `grok_{id}` |
 | Zcode | `~/.zcode/cli/db/db.sqlite` | `zcode` / `zc_{id}` |
+| Antigravity | `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl` | `antigravity` / `ag_{id}` |
 
 Behavior:
 - Auto mode silently skips stores that don't exist; explicitly naming a missing
   store returns `SourceNotFound`.
 - Incremental by default (`sync_state` per source); `--full` re-imports everything.
-- System/developer prompt boilerplate is never imported; Codex `response_item` messages and git worktree path collapse (`.worktrees` / `.claude/worktrees`) are supported.
+- System/developer prompt boilerplate (and internal Antigravity subagent transcripts with no `USER_INPUT`) is never imported; Codex `response_item` messages and git worktree path collapse (`.worktrees` / `.claude/worktrees`) are supported.
 - Foreign databases are opened read-only.
 - Each session becomes one drawer: room = slugified title, content = title +
   date + directory + first user message + assistant text (head/tail bounded).
@@ -151,7 +153,7 @@ src/
 ├── db.rs              – Typed SQLite operations: drawers, FTS5, vec0, audit_log, palace_meta, graph, bulk ops
 ├── audit_export.rs    – Read-only palace audit (--json) and Markdown directory export
 ├── embed.rs           – ONNX inference via tract, attention-mask mean pooling
-├── import_sessions.rs – Typed multi-source session importer (OpenCode, Codex, Grok, Zcode)
+├── import_sessions.rs – Typed multi-source session importer (OpenCode, Codex, Grok, Zcode, Antigravity)
 ├── import_palace.rs   – Cross-version palace importer
 ├── indexer.rs         – File system indexer (.gitignore, .git/info/exclude, worktree skip)
 ├── hallways.rs        – Structural entity co-occurrence graph (no NLP)
@@ -278,7 +280,7 @@ mempalace import-palace /path/to/old/palace.db
 mempalace search "login bug" --wing codex --limit 10
 mempalace search "read-only databases" --room backend --source /tmp/notes.md
 
-# Import agent sessions (auto-discovers OpenCode/Codex/Grok/Zcode)
+# Import agent sessions (auto-discovers OpenCode/Codex/Grok/Zcode/Antigravity)
 mempalace index-sessions
 
 # Index source code with whitelist

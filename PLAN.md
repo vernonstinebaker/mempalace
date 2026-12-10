@@ -1521,3 +1521,10 @@ Disjoint file ownership allows Tracks 29A, 29B, and 29C to run concurrently:
 - Retired all remaining production `serde_json::Value` returns in `src/db.rs` (0 `json!` in prod; only `AuditEntry.params` keeps `Value`), removed `serde_json` from `src/profile.rs` and `src/main.rs`, and removed the `#[cfg(test)]` `kg.add_triple` shim in `src/knowledge_graph.rs`.
 - Updated `README.md` for `--light` mode, `readOnlyHint`, `audit [--json]`, Markdown `export <dir>`, Codex `response_item` + worktree collapse, `.git/info/exclude`, SQLite `audit_log`, and updated module layout; installed release binary to `/Users/vds/bin/mempalace-mcp` via `make install`.
 - Verification: `cargo fmt -- --check` clean; `cargo clippy --release --bins -- -D warnings` 0 warnings/0 errors; `cargo test --release` 326 passed (322 unit + 4 CLI).
+
+### 2026-12-10 — Antigravity session importer (`SessionSource::Antigravity`)
+
+- Reopened the Phase 26 parked Antigravity item now that local transcripts exist at `~/.gemini/antigravity/brain/<conversation-id>/.system_generated/logs/transcript.jsonl`.
+- Added `SessionSource::Antigravity`, `SourcePaths.antigravity_home` (`MEMPALACE_ANTIGRAVITY_HOME`), `import_antigravity`, and `collect_antigravity_sessions` in `src/import_sessions.rs`: parses `USER_INPUT` (stripping `<USER_REQUEST>`/`<ADDITIONAL_METADATA>` wrappers) and `PLANNER_RESPONSE`, skips internal subagent runs lacking `USER_INPUT`, and files drawers under wing `antigravity` with stable ID `ag_{id}`.
+- Updated `TOOLS_JSON` (`src/mcp.rs`), CLI `usage()` (`src/main.rs`), `README.md`, and portfolio `projects/mempalace.html`.
+- Verification: `cargo fmt -- --check` clean; `cargo clippy --release --bins -- -D warnings` 0 warnings/0 errors; `cargo test --release` **329 passed** (325 unit + 4 CLI).

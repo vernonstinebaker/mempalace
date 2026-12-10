@@ -676,9 +676,151 @@ pub fn collect_zcode_sessions(zcode_db_path: &str) -> Result<Vec<RawSession>> {
     collect_opencode_style(&conn)
 }
 
+// ── Antigravity adapter ───────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct AntigravityLine {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+}
+
+/// Import Antigravity sessions (`~/.gemini/antigravity/brain`) into the palace.
+/// Wing="antigravity", stable drawer IDs `ag_{conversation_id}`.
+pub fn import_antigravity(
+    db: &Database,
+    antigravity_home: &Path,
+    embedder: Option<&Embedder>,
+    full: bool,
+) -> Result<usize> {
+    let sessions = collect_antigravity_sessions(antigravity_home);
+    let cfg = ImportConfig {
+        source_key: "antigravity_sessions",
+        wing: "antigravity",
+        id_prefix: "ag_",
+        full,
+    };
+    import_raw_sessions(db, &cfg, sessions, embedder)
+}
+
+/// Collect normalized user-facing sessions from an Antigravity `brain/` root.
+///
+/// Layout: `<brain>/<conversation-id>/.system_generated/logs/transcript.jsonl`.
+/// Transcripts with no `USER_INPUT` lines (internal subagents) are skipped.
+pub fn collect_antigravity_sessions(antigravity_home: &Path) -> Vec<RawSession> {
+    let Ok(entries) = std::fs::read_dir(antigravity_home) else {
+        return Vec::new();
+    };
+    let mut conv_dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    conv_dirs.sort();
+    let max_chars = session_max_chars();
+    conv_dirs
+        .into_iter()
+        .filter_map(|dir| parse_antigravity_session(&dir, max_chars))
+        .collect()
+}
+
+fn parse_antigravity_session(conv_dir: &Path, max_chars: usize) -> Option<RawSession> {
+    let conv_id = conv_dir.file_name()?.to_str()?.to_string();
+    let transcript = conv_dir
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    let text = std::fs::read_to_string(&transcript).ok()?;
+    let (turns, max_ts) = parse_antigravity_lines(&text);
+    let first_user = turns.user.first()?;
+    let updated_at_ms = if max_ts > 0 {
+        max_ts
+    } else {
+        file_mtime_ms(&transcript)
+    };
+    let title = first_user
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(80)
+        .collect::<String>();
+    let body = head_tail_texts(&turns.assistant, max_chars);
+    let content = format_session_content(&SessionDraft {
+        id: &conv_id,
+        title: &title,
+        updated_at_ms,
+        cwd: "",
+        tool_line: "",
+        first_user: Some(first_user.as_str()),
+        summary: "",
+        body: &body,
+    });
+    Some(RawSession {
+        id: conv_id,
+        title,
+        updated_at_ms,
+        content,
+    })
+}
+
+fn parse_antigravity_lines(text: &str) -> (ChatTurns, i64) {
+    let mut turns = ChatTurns::default();
+    let mut max_ts = 0i64;
+    for line in text.lines() {
+        let Ok(entry) = serde_json::from_str::<AntigravityLine>(line) else {
+            continue;
+        };
+        if let Some(ts) = entry.created_at.as_deref().and_then(parse_rfc3339_ms) {
+            max_ts = max_ts.max(ts);
+        }
+        let Some(raw) = entry.content else {
+            continue;
+        };
+        match entry.kind.as_str() {
+            "USER_INPUT" => {
+                let cleaned = strip_user_request_wrappers(&raw);
+                if !cleaned.is_empty() {
+                    turns.user.push(cleaned);
+                }
+            }
+            "PLANNER_RESPONSE" => {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    turns.assistant.push(trimmed.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    (turns, max_ts)
+}
+
+fn strip_user_request_wrappers(raw: &str) -> String {
+    let without_meta = raw
+        .split_once("<ADDITIONAL_METADATA>")
+        .map_or(raw, |(head, _)| head);
+    let inner = without_meta
+        .replace("<USER_REQUEST>", "")
+        .replace("</USER_REQUEST>", "");
+    inner.trim().to_string()
+}
+
+fn file_mtime_ms(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
 // ── Multi-source routing ──────────────────────────────────────────────────────
 
-pub const SOURCE_NAMES: &[&str] = &["opencode", "codex", "grok", "zcode"];
+pub const SOURCE_NAMES: &[&str] = &["opencode", "codex", "grok", "zcode", "antigravity"];
 
 /// Typed session source selector for CLI and MCP routing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -689,11 +831,18 @@ pub enum SessionSource {
     Codex,
     Grok,
     Zcode,
+    Antigravity,
 }
 
 impl SessionSource {
     /// All concrete (non-`Auto`) session sources in canonical import order.
-    pub const CONCRETE: [Self; 4] = [Self::OpenCode, Self::Codex, Self::Grok, Self::Zcode];
+    pub const CONCRETE: [Self; 5] = [
+        Self::OpenCode,
+        Self::Codex,
+        Self::Grok,
+        Self::Zcode,
+        Self::Antigravity,
+    ];
 
     /// Parse a CLI or MCP source string into a typed [`SessionSource`].
     pub fn parse(s: &str) -> Result<Self> {
@@ -703,6 +852,7 @@ impl SessionSource {
             "codex" => Ok(Self::Codex),
             "grok" => Ok(Self::Grok),
             "zcode" => Ok(Self::Zcode),
+            "antigravity" => Ok(Self::Antigravity),
             other => anyhow::bail!(
                 "InvalidSource: unknown session source '{other}' (expected one of: auto, {})",
                 SOURCE_NAMES.join(", ")
@@ -718,6 +868,7 @@ impl SessionSource {
             Self::Codex => "codex",
             Self::Grok => "grok",
             Self::Zcode => "zcode",
+            Self::Antigravity => "antigravity",
         }
     }
 }
@@ -728,6 +879,7 @@ pub struct SourcePaths {
     pub codex_home: PathBuf,
     pub grok_home: PathBuf,
     pub zcode_db: PathBuf,
+    pub antigravity_home: PathBuf,
 }
 
 impl SourcePaths {
@@ -757,6 +909,10 @@ impl SourcePaths {
                 "MEMPALACE_ZCODE_DB",
                 PathBuf::from(format!("{home}/.zcode/cli/db/db.sqlite")),
             ),
+            antigravity_home: env_path(
+                "MEMPALACE_ANTIGRAVITY_HOME",
+                PathBuf::from(format!("{home}/.gemini/antigravity/brain")),
+            ),
         }
     }
 
@@ -767,6 +923,7 @@ impl SourcePaths {
             SessionSource::Codex => self.codex_home.join("sessions").is_dir(),
             SessionSource::Grok => self.grok_home.join("sessions").is_dir(),
             SessionSource::Zcode => self.zcode_db.is_file(),
+            SessionSource::Antigravity => self.antigravity_home.is_dir(),
         }
     }
 }
@@ -810,6 +967,9 @@ fn import_source(
         SessionSource::Grok => import_grok(db, &paths.grok_home, embedder, full)?,
         SessionSource::Zcode => {
             import_zcode(db, &paths.zcode_db.to_string_lossy(), embedder, full)?
+        }
+        SessionSource::Antigravity => {
+            import_antigravity(db, &paths.antigravity_home, embedder, full)?
         }
     };
     Ok((name.to_string(), n))
@@ -1836,6 +1996,17 @@ mod tests {
         } else {
             root.join("no-opencode.db")
         };
+        if with_stores.contains(&"antigravity") {
+            let ag_home = root.join("antigravity");
+            write_antigravity_transcript(
+                &ag_home,
+                "ag-route-1",
+                &[
+                    r#"{"type":"USER_INPUT","created_at":"2026-08-01T10:00:00Z","content":"<USER_REQUEST>\nroute antigravity\n</USER_REQUEST>"}"#,
+                    r#"{"type":"PLANNER_RESPONSE","created_at":"2026-08-01T10:00:02Z","content":"routed ok"}"#,
+                ],
+            );
+        }
         SourcePaths {
             opencode_db,
             codex_home: if with_stores.contains(&"codex") {
@@ -1849,6 +2020,11 @@ mod tests {
                 root.join("no-grok")
             },
             zcode_db,
+            antigravity_home: if with_stores.contains(&"antigravity") {
+                root.join("antigravity")
+            } else {
+                root.join("no-antigravity")
+            },
         }
     }
 
@@ -2067,6 +2243,10 @@ mod tests {
         assert_eq!(SessionSource::parse("codex").unwrap(), SessionSource::Codex);
         assert_eq!(SessionSource::parse("grok").unwrap(), SessionSource::Grok);
         assert_eq!(SessionSource::parse("zcode").unwrap(), SessionSource::Zcode);
+        assert_eq!(
+            SessionSource::parse("antigravity").unwrap(),
+            SessionSource::Antigravity
+        );
         assert!(SessionSource::parse("unknown")
             .unwrap_err()
             .to_string()
@@ -2079,6 +2259,7 @@ mod tests {
             SessionSource::Codex,
             SessionSource::Grok,
             SessionSource::Zcode,
+            SessionSource::Antigravity,
         ] {
             let json = serde_json::to_string(&src).unwrap();
             assert_eq!(json, format!("\"{}\"", src.as_str()));
@@ -2097,5 +2278,100 @@ mod tests {
         let (name, count) = import_one(&db, "codex", &paths, None, true).unwrap();
         assert_eq!(name, "codex");
         assert_eq!(count, 1);
+    }
+
+    // ── Antigravity adapter tests ─────────────────────────────────────────────
+
+    fn write_antigravity_transcript(home: &std::path::Path, conv_id: &str, lines: &[&str]) {
+        let dir = home.join(conv_id).join(".system_generated").join("logs");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("transcript.jsonl"), lines.join("\n")).unwrap();
+    }
+
+    #[test]
+    fn antigravity_parses_user_and_planner_and_strips_tags() {
+        let (_dir, db) = test_db();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("brain");
+        write_antigravity_transcript(
+            &home,
+            "conv-1111-aaaa",
+            &[
+                r#"{"type":"USER_INPUT","created_at":"2026-12-10T10:00:00Z","content":"<USER_REQUEST>\nFix clippy rules in mempalace\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time: 2026\n</ADDITIONAL_METADATA>"}"#,
+                r#"{"type":"SYSTEM_MESSAGE","created_at":"2026-12-10T10:00:01Z","content":"HIDDEN_SYSTEM_BOILERPLATE"}"#,
+                r#"{"type":"GENERIC","created_at":"2026-12-10T10:00:02Z","content":"HIDDEN_GENERIC_TOOL_LOG"}"#,
+                r#"{"type":"PLANNER_RESPONSE","created_at":"2026-12-10T10:00:05Z","thinking":"HIDDEN_THINKING","content":"Added clippy.toml and updated Cargo.toml."}"#,
+                "not valid json",
+            ],
+        );
+
+        let n = import_antigravity(&db, &home, None, false).unwrap();
+        assert_eq!(n, 1);
+
+        let drawer = db.get_drawer("ag_conv-1111-aaaa").unwrap();
+        assert_eq!(drawer.wing, "antigravity");
+        assert!(drawer
+            .content
+            .contains("First message: Fix clippy rules in mempalace"));
+        assert!(drawer
+            .content
+            .contains("Added clippy.toml and updated Cargo.toml."));
+        assert!(!drawer.content.contains("<USER_REQUEST>"));
+        assert!(!drawer.content.contains("ADDITIONAL_METADATA"));
+        assert!(!drawer.content.contains("HIDDEN_SYSTEM_BOILERPLATE"));
+        assert!(!drawer.content.contains("HIDDEN_GENERIC_TOOL_LOG"));
+        assert!(!drawer.content.contains("HIDDEN_THINKING"));
+    }
+
+    #[test]
+    fn antigravity_skips_subagent_transcripts_without_user_input() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("brain");
+        write_antigravity_transcript(
+            &home,
+            "subagent-only-1",
+            &[
+                r#"{"type":"SYSTEM_MESSAGE","created_at":"2026-12-10T10:00:00Z","content":"subagent prompt"}"#,
+                r#"{"type":"PLANNER_RESPONSE","created_at":"2026-12-10T10:00:05Z","content":"Subagent report."}"#,
+            ],
+        );
+
+        let sessions = collect_antigravity_sessions(&home);
+        assert!(
+            sessions.is_empty(),
+            "subagent runs without USER_INPUT should be skipped"
+        );
+    }
+
+    #[test]
+    fn antigravity_incremental_and_dedup() {
+        let (_dir, db) = test_db();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("brain");
+        write_antigravity_transcript(
+            &home,
+            "conv-inc-1",
+            &[
+                r#"{"type":"USER_INPUT","created_at":"2026-12-10T10:00:00Z","content":"<USER_REQUEST>\nHello\n</USER_REQUEST>"}"#,
+                r#"{"type":"PLANNER_RESPONSE","created_at":"2026-12-10T10:00:05Z","content":"Hi there."}"#,
+            ],
+        );
+
+        assert_eq!(import_antigravity(&db, &home, None, false).unwrap(), 1);
+        assert_eq!(import_antigravity(&db, &home, None, false).unwrap(), 0);
+        // Full re-run with identical content still deduplicates to 0.
+        assert_eq!(import_antigravity(&db, &home, None, true).unwrap(), 0);
+
+        // New message bumps timestamp -> incremental import picks it up.
+        write_antigravity_transcript(
+            &home,
+            "conv-inc-1",
+            &[
+                r#"{"type":"USER_INPUT","created_at":"2026-12-10T10:00:00Z","content":"<USER_REQUEST>\nHello\n</USER_REQUEST>"}"#,
+                r#"{"type":"PLANNER_RESPONSE","created_at":"2026-12-10T10:00:05Z","content":"Hi there."}"#,
+                r#"{"type":"PLANNER_RESPONSE","created_at":"2026-12-10T10:01:00Z","content":"Follow-up reply."}"#,
+            ],
+        );
+        assert_eq!(import_antigravity(&db, &home, None, false).unwrap(), 1);
     }
 }

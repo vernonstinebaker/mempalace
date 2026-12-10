@@ -143,7 +143,7 @@ Commands:
                         [--limit N] [--wing W] [--room R] [--source FILE]
   index <directory>     Index a directory into the palace
   index-sessions        Import coding-session transcripts
-                        [--source auto|opencode|codex|grok|zcode]
+                        [--source auto|opencode|codex|grok|zcode|antigravity]
                         [--db <path>] [--full]
   import-palace <db>    Import an existing palace database
   reindex               Backfill missing vector embeddings
