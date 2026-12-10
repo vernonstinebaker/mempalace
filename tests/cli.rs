@@ -59,3 +59,26 @@ fn unknown_subcommand_exits_two_with_a_message() {
     );
     assert!(out.stdout.is_empty(), "errors belong on stderr");
 }
+
+#[test]
+fn main_returns_nonzero_without_panicking_on_bad_palace() {
+    let out = Command::new(env!("CARGO_BIN_EXE_mempalace-mcp"))
+        .args(["info"])
+        .env("MEMPALACE_PALACE_PATH", "/dev/null/palace")
+        .stdin(Stdio::null())
+        .output()
+        .expect("failed to execute mempalace-mcp");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected exit code 1 on bad palace, got {:?}, stderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("panicked"),
+        "CLI must not panic on bad palace, stderr: {stderr}"
+    );
+    assert!(!stderr.is_empty(), "expected error message on stderr");
+}

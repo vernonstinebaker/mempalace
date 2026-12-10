@@ -27,14 +27,23 @@ When working with or extending the MemPalace MCP server, follow these guidelines
 - Document non-obvious invariants and why they exist
 - Keep functions focused: one responsibility per function
 
+### 5. **Strict Typing, Discriminated Unions & Simplicity (AI Guardrails)**
+Enforced by `clippy.toml` and `[lints.clippy]` in `Cargo.toml`:
+- **No `serde_json::Value` in domain modules** (`db`, `knowledge_graph`, `hallways`, `profile`, `import_sessions`): return `#[derive(Serialize)]` domain structs and accept `#[derive(Deserialize)]` structs/enums. Reserve `Value` strictly for the outer JSON-RPC envelope.
+- **Model modes, actions, directions, sources, and errors as exhaustive Rust `enum`s** (discriminated unions) — never `&str` flags or `e.to_string().contains(...)` error matching. Avoid `_` wildcard arms on domain enums (`wildcard_enum_match_arm = "deny"`).
+- **Newtypes at the boundary**: parse validated inputs once (`PalaceName`, `IsoDate`, `DrawerId`) via `TryFrom`/Serde so invalid states are unrepresentable downstream.
+- **Hard complexity budgets**: max **5** function arguments, max **60** lines per function, max cognitive complexity **12**. Extract a typed request struct or split responsibilities rather than growing a monolith.
+- **No AI shortcuts**: zero `unwrap()`, `expect()`, `panic!()`, `todo!()`, or `unimplemented!()` in non-test code (`allow-unwrap-in-tests` / `allow-expect-in-tests` enabled in `clippy.toml`).
+- **No silent lint suppression**: never add `#[allow(clippy::...)]` without a brief comment explaining why.
+
 ## 🔧 MCP Tool Guidelines
 
 When adding or modifying tools in `src/mcp.rs`:
 
 ### Input Validation
-- Use helper functions: `get_str()`, `get_i64()`, `get_bool()` from `mcp.rs`
-- Validate ranges (e.g., `limit > 0 && limit <= 1000`)
-- Reject invalid UTF-8 early
+- Deserialize tool arguments into typed structs / the `ToolCall` discriminated union (`#[serde(tag = "name", content = "arguments")]`); avoid ad-hoc `Value::get` chains.
+- Validate ranges (e.g., `limit > 0 && limit <= 1000`) and domain newtypes at deserialization/boundary time.
+- Reject invalid UTF-8 early.
 - Return standardized JSON error responses:
   ```json
   {
@@ -46,15 +55,15 @@ When adding or modifying tools in `src/mcp.rs`:
 ### Response Shape
 - Success: `{ "success": true, ...result fields... }`
 - Error: `{ "success": false, "error": "..." }`
-- Never return raw database errors to clients — map to user-actionable messages
+- Never return raw database errors to clients — map typed `PalaceError` variants to user-actionable messages
 - For list results, return `{"success": true, "items": [...]}` rather than nesting
 
 ### Tool Lifecycle
-1. Add JSON schema to `TOOLS_JSON` constant (keep alphabetized)
-2. Add handler arm in `handle_tool_call` match statement
-3. Implement core logic in `db.rs` (prefer private helpers over putting everything in mcp.rs)
+1. Add the variant + typed args struct to `ToolCall` (single source of truth for dispatch, `is_mutating()`, and `readOnlyHint`)
+2. Keep `TOOLS_JSON` (or schema builder) synchronized with `ToolCall` and covered by a schema/dispatch parity test
+3. Implement core logic in typed domain modules (`db.rs`, `knowledge_graph.rs`, etc.)
 4. Update `docs/` or README if user-facing behavior changes
-5. Add tests if non-trivial logic
+5. Add TDD tests covering success, edge, and error paths
 
 ## 💾 Database Guidelines (`src/db.rs`)
 

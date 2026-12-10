@@ -45,18 +45,19 @@ This mirrors the rigor of academic hybrid retrieval while staying within the sin
 
 ### 4. **MCP-First Tool Design**
 All 49 tools follow MCP conventions:
-- Consistent JSON-RPC over stdio transport
-- Rich inputSchema validation
-- Standardized success/error response shapes
-- Agent diary and knowledge graph tools match the original spec
-- New tools (`update_drawer`, `bulk_replace`) added for maintenance workflows
+- Consistent JSON-RPC over stdio transport (strict `-32600`/`-32601`/`-32602` error envelopes)
+- Typed `ToolCall` discriminated union dispatch + `annotations.readOnlyHint` on every tool
+- `--light` 4-tool mode (`mempalace_memory`, `mempalace_recall`, `mempalace_context`, `mempalace_status`) for ~4× smaller schema overhead
+- Standardized success/error response shapes backed by typed `PalaceError`
+- Agent diary and knowledge graph tools match the original spec (including `kg_timeline` pagination and closed-interval `kg_add` dedup)
+- Maintenance tools (`update_drawer` with `last_modified`, `bulk_replace`, `sync` with directory corroboration, SQLite `audit_log`)
 
 ### 5. **Search with Recency Awareness**
   `mempalace_search` supports three sort modes:
   - `relevance` (default): hybrid vector + FTS5 with Reciprocal Rank Fusion
   - `recency`: newest first, FTS5-filtered
   - `hybrid`: RRF fusion with exponential time decay boost
-  - Pagination via `offset`, date range via `filed_after`/`filed_before`, exact `source_file` filter, optional `max_distance`
+  - Pagination via `offset`, date range via `filed_after`/`filed_before`, exact `source_file` filter, optional `max_distance` (no default cutoff unless explicitly passed)
 
 ### 6. **Incremental Session Sync**
   `mempalace_import_sessions` tracks last imported timestamp via `sync_state`
@@ -98,7 +99,7 @@ Behavior:
 - Auto mode silently skips stores that don't exist; explicitly naming a missing
   store returns `SourceNotFound`.
 - Incremental by default (`sync_state` per source); `--full` re-imports everything.
-- System/developer prompt boilerplate is never imported.
+- System/developer prompt boilerplate is never imported; Codex `response_item` messages and git worktree path collapse (`.worktrees` / `.claude/worktrees`) are supported.
 - Foreign databases are opened read-only.
 - Each session becomes one drawer: room = slugified title, content = title +
   date + directory + first user message + assistant text (head/tail bounded).
@@ -117,7 +118,7 @@ Indexes plain text files into the palace:
 - `source_file` = relative path from root
 - `added_by` = "indexer"
 - Skips binaries via null-byte detection
-- Respects `.gitignore` patterns automatically
+- Respects `.gitignore` and `.git/info/exclude` patterns and skips `.worktrees` / `.claude/worktrees` automatically
 
 ### ⚙️ Maintenance Tools
 ```sh
@@ -145,19 +146,20 @@ These transform MemPalace from write-only to a fully maintainable memory system.
 
 ```
 src/
-├── main.rs      – Binary entry point: loads ONNX model/tokenizer, dispatches MCP
-├── mcp.rs       – MCP tool handlers (49 tools, JSON-RPC over stdio)
-├── db.rs        – Core SQLite operations: drawers, FTS5, vec0, KG, graph, bulk ops
-├── embed.rs     – ONNX inference via tract, attention-mask mean pooling
-├── import_sessions.rs – OpenCode session import logic
+├── main.rs            – Panickless ExitCode CLI entry point & subcommand dispatch
+├── mcp.rs             – Typed ToolCall discriminated-union MCP server (49 tools, --light 4-tool mode)
+├── db.rs              – Typed SQLite operations: drawers, FTS5, vec0, audit_log, palace_meta, graph, bulk ops
+├── audit_export.rs    – Read-only palace audit (--json) and Markdown directory export
+├── embed.rs           – ONNX inference via tract, attention-mask mean pooling
+├── import_sessions.rs – Typed multi-source session importer (OpenCode, Codex, Grok, Zcode)
 ├── import_palace.rs   – Cross-version palace importer
-├── indexer.rs     – File system indexer with whitelist/blacklist support
-├── hallways.rs    – Structural entity co-occurrence graph (no NLP)
-├── lock.rs        – Process writer flock
-├── profile.rs     – Derived profile + one-call context
-├── validate.rs    – Query/date/name sanitizers
-├── wal.rs         – JSONL write-ahead audit log
-└── knowledge_graph.rs – Triple store with temporal validity and supersede
+├── indexer.rs         – File system indexer (.gitignore, .git/info/exclude, worktree skip)
+├── hallways.rs        – Structural entity co-occurrence graph (no NLP)
+├── lock.rs            – Process writer flock
+├── profile.rs         – Derived profile + one-call context
+├── validate.rs        – Validated newtypes (PalaceName, IsoDate, DrawerId) & sanitizers
+├── wal.rs             – Audit-log redaction and UTC timestamp formatting
+└── knowledge_graph.rs – Typed triple store with temporal validity, supersede & pagination
 
 bench/
   longmemeval_rust_useronly.py – 500-question episodic memory benchmark (user turns)
@@ -242,8 +244,11 @@ MEMPALACE_PALACE_PATH=~/mempalace mempalace-mcp --info
 
 ### MCP Server Mode (default)
 ```sh
-# stdio transport (used by OpenCode/OpenCat)
+# stdio transport (full 49-tool surface)
 MEMPALACE_PALACE_PATH=~/mempalace mempalace-mcp
+
+# lightweight 4-tool mode (memory, recall, context, status — ~4x smaller schema)
+MEMPALACE_PALACE_PATH=~/mempalace mempalace-mcp --light
 ```
 
 ### Help & Version
@@ -284,6 +289,13 @@ mempalace bulk_replace --find "OldProject" --replace "NewProject" --wing project
 
 # Re-embed any drawers missing vectors
 mempalace reindex
+
+# Read-only palace health & organization audit (human-readable or JSON)
+mempalace audit
+mempalace audit --json
+
+# Export wings and rooms as verbatim Markdown files
+mempalace export /path/to/markdown-export
 ```
 
 ## License and support

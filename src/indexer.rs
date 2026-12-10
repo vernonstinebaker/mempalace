@@ -32,6 +32,7 @@ const SKIP_DIRS: &[&str] = &[
     ".gradle",
     ".idea",
     ".vscode",
+    ".worktrees",
     "pods",        // iOS CocoaPods
     "deriveddata", // Xcode
 ];
@@ -54,8 +55,8 @@ const SKIP_FILES: &[&str] = &[
 ];
 
 /// File extensions treated as text (indexable).
-/// Override at runtime with the MEMPALACE_EXTENSIONS env var:
-///   MEMPALACE_EXTENSIONS="rs,go,py,md"  (comma-separated, replaces the default list)
+/// Override at runtime with the `MEMPALACE_EXTENSIONS` env var:
+///   `MEMPALACE_EXTENSIONS="rs,go,py,md"` (comma-separated, replaces the default list)
 const DEFAULT_TEXT_EXTENSIONS: &[&str] = &[
     "rs",
     "c",
@@ -139,7 +140,7 @@ const MAX_FILE_BYTES: u64 = 500 * 1024;
 /// Max content length stored per drawer (4000 chars)
 const MAX_CONTENT_CHARS: usize = 4000;
 
-/// Resolve the active extension list: MEMPALACE_EXTENSIONS env var overrides the default.
+/// Resolve the active extension list: `MEMPALACE_EXTENSIONS` env var overrides the default.
 fn active_extensions() -> Vec<String> {
     if let Ok(val) = std::env::var("MEMPALACE_EXTENSIONS") {
         let exts: Vec<String> = val
@@ -153,7 +154,7 @@ fn active_extensions() -> Vec<String> {
     }
     DEFAULT_TEXT_EXTENSIONS
         .iter()
-        .map(|s| s.to_string())
+        .map(ToString::to_string)
         .collect()
 }
 
@@ -170,10 +171,269 @@ pub fn index_directory(db: &Database, root: &str, embedder: Option<&Embedder>) -
     )
 }
 
+#[derive(Clone, Copy)]
 pub struct IndexOptions<'a> {
     pub wing: Option<&'a str>,
     pub limit: usize,
     pub dry_run: bool,
+}
+
+struct IgnoreRule {
+    pattern: String,
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+}
+
+impl IgnoreRule {
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return None;
+        }
+        let (negated, rest) = trimmed
+            .strip_prefix('!')
+            .map_or((false, trimmed), |r| (true, r));
+        let (dir_only, rest) = rest.strip_suffix('/').map_or((false, rest), |r| (true, r));
+        let (leading_slash, rest) = rest.strip_prefix('/').map_or((false, rest), |r| (true, r));
+        if rest.is_empty() {
+            return None;
+        }
+        let anchored = leading_slash || rest.contains('/');
+        Some(Self {
+            pattern: rest.to_string(),
+            negated,
+            dir_only,
+            anchored,
+        })
+    }
+
+    fn matches(&self, rel_slash: &str, is_dir: bool) -> bool {
+        if self.dir_only && !is_dir {
+            return false;
+        }
+        if self.anchored {
+            glob_match(&self.pattern, rel_slash)
+        } else {
+            let basename = rel_slash.rsplit('/').next().unwrap_or(rel_slash);
+            segment_glob_match(&self.pattern, basename)
+        }
+    }
+}
+
+struct IgnoreRules {
+    rules: Vec<IgnoreRule>,
+}
+
+impl IgnoreRules {
+    fn load(root: &Path) -> Self {
+        let mut rules = Vec::new();
+        let sources = [
+            root.join(".git").join("info").join("exclude"),
+            root.join(".gitignore"),
+        ];
+        for src in sources {
+            if let Ok(text) = std::fs::read_to_string(src) {
+                rules.extend(text.lines().filter_map(IgnoreRule::parse));
+            }
+        }
+        Self { rules }
+    }
+
+    fn is_ignored(&self, rel: &Path, is_dir: bool) -> bool {
+        if self.rules.is_empty() {
+            return false;
+        }
+        let rel_slash = rel.to_string_lossy().replace('\\', "/");
+        let mut ignored = false;
+        for rule in &self.rules {
+            if rule.matches(&rel_slash, is_dir) {
+                ignored = !rule.negated;
+            }
+        }
+        ignored
+    }
+}
+
+fn advance_wildcard_row(dp: &[bool]) -> Vec<bool> {
+    let mut next = vec![false; dp.len()];
+    let mut seen = false;
+    for (idx, &prev) in dp.iter().enumerate() {
+        seen = seen || prev;
+        next[idx] = seen;
+    }
+    next
+}
+
+fn advance_exact_row<T>(dp: &[bool], items: &[T], matches: impl Fn(&T) -> bool) -> Vec<bool> {
+    let mut next = vec![false; dp.len()];
+    for (idx, item) in items.iter().enumerate() {
+        if dp[idx] && matches(item) {
+            next[idx + 1] = true;
+        }
+    }
+    next
+}
+
+/// Match a slash-separated path pattern (supporting `**`, `*`, `?`) against a path.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let txt_segs: Vec<&str> = text.split('/').collect();
+    let mut dp = vec![false; txt_segs.len() + 1];
+    dp[0] = true;
+    for pat in pattern.split('/') {
+        dp = if pat == "**" {
+            advance_wildcard_row(&dp)
+        } else {
+            advance_exact_row(&dp, &txt_segs, |txt| segment_glob_match(pat, txt))
+        };
+    }
+    dp[txt_segs.len()]
+}
+
+/// Match a single path segment pattern (supporting `*` and `?`) against a segment.
+fn segment_glob_match(pattern: &str, text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let mut dp = vec![false; chars.len() + 1];
+    dp[0] = true;
+    for p_ch in pattern.chars() {
+        dp = if p_ch == '*' {
+            advance_wildcard_row(&dp)
+        } else {
+            advance_exact_row(&dp, &chars, |&t_ch| p_ch == '?' || p_ch == t_ch)
+        };
+    }
+    dp[chars.len()]
+}
+
+fn is_worktree_dir(root: &Path, entry_path: &Path) -> bool {
+    let rel = entry_path.strip_prefix(root).unwrap_or(entry_path);
+    let mut prev_claude = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(".claude"));
+    for comp in rel.components() {
+        let name = comp.as_os_str().to_str().unwrap_or("");
+        if name.eq_ignore_ascii_case(".worktrees")
+            || (prev_claude && name.eq_ignore_ascii_case("worktrees"))
+        {
+            return true;
+        }
+        prev_claude = name.eq_ignore_ascii_case(".claude");
+    }
+    false
+}
+
+fn should_visit_entry(entry: &walkdir::DirEntry, root: &Path, ignore: &IgnoreRules) -> bool {
+    if entry.depth() == 0 {
+        return true;
+    }
+    let rel = entry.path().strip_prefix(root).unwrap_or(entry.path());
+    let is_dir = entry.file_type().is_dir();
+    if is_dir {
+        let name = entry.file_name().to_str().unwrap_or("");
+        if name.starts_with('.')
+            || SKIP_DIRS.contains(&name.to_lowercase().as_str())
+            || is_worktree_dir(root, entry.path())
+        {
+            return false;
+        }
+    }
+    !ignore.is_ignored(rel, is_dir)
+}
+
+fn is_indexable_file(path: &Path, extensions: &[String]) -> bool {
+    if path.is_dir() {
+        return false;
+    }
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if file_name.starts_with('.') {
+        return false;
+    }
+    let name_lower = file_name.to_lowercase();
+    if SKIP_FILES.contains(&name_lower.as_str()) {
+        return false;
+    }
+    let Ok(meta) = path.metadata() else {
+        return false;
+    };
+    if meta.len() == 0 || meta.len() > MAX_FILE_BYTES {
+        return false;
+    }
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) => extensions.contains(&ext.to_lowercase()),
+        None => matches!(
+            name_lower.as_str(),
+            "makefile" | "dockerfile" | "readme" | "license" | "gitignore" | "gitattributes"
+        ),
+    }
+}
+
+fn resolve_wing_name(root_path: &Path, wing: Option<&str>) -> String {
+    wing.map_or_else(
+        || {
+            root_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("files")
+                .to_lowercase()
+                .replace(' ', "_")
+        },
+        ToString::to_string,
+    )
+}
+
+struct IndexContext<'a> {
+    db: &'a Database,
+    embedder: Option<&'a Embedder>,
+    root_path: &'a Path,
+    wing_name: &'a str,
+    dry_run: bool,
+}
+
+fn apply_mtime(db: &Database, id: &str, path: &Path) {
+    if let Ok(meta) = path.metadata() {
+        if let Ok(mtime) = meta.modified() {
+            if let Ok(ts) = systemtime_to_sql(mtime) {
+                let _ = db.set_authored_at(id, &ts);
+            }
+        }
+    }
+}
+
+fn index_single_file(ctx: &IndexContext<'_>, path: &Path) -> bool {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    if content.trim().is_empty() {
+        return false;
+    }
+    if ctx.dry_run {
+        return true;
+    }
+    let rel = path.strip_prefix(ctx.root_path).unwrap_or(path);
+    let room_name = slugify_path(rel);
+    let content_truncated: String = content.chars().take(MAX_CONTENT_CHARS).collect();
+    let stored = format!("FILE: {}\n\n{content_truncated}", path.display());
+    let source_file = path.to_str().unwrap_or("");
+    match ctx.db.add_drawer(
+        ctx.wing_name,
+        &room_name,
+        &stored,
+        Some(source_file),
+        "indexer",
+        ctx.embedder,
+    ) {
+        Ok(id) => {
+            apply_mtime(ctx.db, &id, path);
+            true
+        }
+        Err(err) => {
+            log!("warn", "skipping {}: {err}", path.display());
+            false
+        }
+    }
 }
 
 pub fn index_directory_with(
@@ -183,183 +443,70 @@ pub fn index_directory_with(
     opts: IndexOptions<'_>,
 ) -> Result<usize> {
     let root_path = Path::new(root).canonicalize()?;
-    let wing_name = opts.wing.map(|s| s.to_string()).unwrap_or_else(|| {
-        root_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("files")
-            .to_lowercase()
-            .replace(' ', "_")
-    });
-
+    let wing_name = resolve_wing_name(&root_path, opts.wing);
     let extensions = active_extensions();
+    let ignore = IgnoreRules::load(&root_path);
+    let ctx = IndexContext {
+        db,
+        embedder,
+        root_path: &root_path,
+        wing_name: &wing_name,
+        dry_run: opts.dry_run,
+    };
 
     let mut count = 0usize;
-
     for entry in WalkDir::new(&root_path)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| {
-            // Prune entire directories early (much faster than post-filter)
-            if e.file_type().is_dir() {
-                let name = e.file_name().to_str().unwrap_or("");
-                // Always skip hidden directories
-                if name.starts_with('.') {
-                    return false;
-                }
-                // Skip known noisy build/dependency directories
-                let name_lower = name.to_lowercase();
-                if SKIP_DIRS.iter().any(|d| *d == name_lower) {
-                    return false;
-                }
-            }
-            true
-        })
-        .filter_map(|e| e.ok())
+        .filter_entry(|e| should_visit_entry(e, &root_path, &ignore))
+        .filter_map(Result::ok)
     {
-        let path = entry.path();
-
-        // Skip directories
-        if path.is_dir() {
+        if !is_indexable_file(entry.path(), &extensions) {
             continue;
         }
-
-        // Skip hidden files
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if name.starts_with('.') {
-                continue;
-            }
-        }
-
-        // Skip known lock/noise files (case-insensitive name match)
-        let file_name_lower = path
-            .file_name()
-            .and_then(|f| f.to_str())
-            .map(|s| s.to_lowercase())
-            .unwrap_or_default();
-
-        if SKIP_FILES.contains(&file_name_lower.as_str()) {
-            continue;
-        }
-
-        // Check file size
-        if let Ok(meta) = path.metadata() {
-            if meta.len() > MAX_FILE_BYTES {
-                continue;
-            }
-            if meta.len() == 0 {
-                continue;
-            }
-        } else {
-            continue;
-        }
-
-        // Check extension
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_lowercase());
-
-        let is_text = match &ext {
-            Some(e) => extensions.contains(e),
-            None => {
-                // Extensionless: allow known names
-                matches!(
-                    file_name_lower.as_str(),
-                    "makefile"
-                        | "dockerfile"
-                        | "readme"
-                        | "license"
-                        | "gitignore"
-                        | "gitattributes"
-                )
-            }
-        };
-
-        if !is_text {
-            continue;
-        }
-
         if opts.limit > 0 && count >= opts.limit {
             break;
         }
-
-        // Read file content (also catches files that look like text but are binary)
-        let content = match std::fs::read_to_string(path) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-
-        if content.trim().is_empty() {
-            continue;
-        }
-
-        // Compute room name from relative path
-        let rel = path.strip_prefix(&root_path).unwrap_or(path);
-        let room = slugify_path(rel);
-
-        // Truncate content
-        let content_truncated: String = content.chars().take(MAX_CONTENT_CHARS).collect();
-
-        // Build stored content: include path header
-        let stored = format!("FILE: {}\n\n{}", path.display(), content_truncated);
-
-        let source_file = path.to_str().unwrap_or("").to_string();
-
-        if opts.dry_run {
+        if index_single_file(&ctx, entry.path()) {
             count += 1;
-            continue;
-        }
-
-        match db.add_drawer(
-            &wing_name,
-            &room,
-            &stored,
-            Some(&source_file),
-            "indexer",
-            embedder,
-        ) {
-            Ok(id) => {
-                if let Ok(meta) = path.metadata() {
-                    if let Ok(mtime) = meta.modified() {
-                        if let Ok(ts) = systemtime_to_sql(mtime) {
-                            let _ = db.set_authored_at(&id, &ts);
-                        }
-                    }
-                }
-                count += 1;
-            }
-            Err(e) => log!("warn", "skipping {}: {e}", path.display()),
         }
     }
 
     Ok(count)
 }
 
-fn systemtime_to_sql(t: std::time::SystemTime) -> Result<String> {
-    let secs = t
+fn systemtime_to_sql(time: std::time::SystemTime) -> Result<String> {
+    let secs = time
         .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .map_err(|err| anyhow::anyhow!("{err}"))?
         .as_secs();
-    let days = secs / 86400;
-    let rem = secs % 86400;
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
     let sec = rem % 60;
     // Civil date from days since epoch (Howard Hinnant algorithm)
-    let z = days as i64 + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
+    let shifted = days.cast_signed() + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let day_of_era = (shifted - era * 146_097).cast_unsigned();
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let base_year = year_of_era.cast_signed() + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_idx = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_idx + 2) / 5 + 1;
+    let month = if month_idx < 10 {
+        month_idx + 3
+    } else {
+        month_idx - 9
+    };
+    let year = if month <= 2 { base_year + 1 } else { base_year };
     Ok(format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        y, m, d, hour, min, sec
+        "{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}"
     ))
 }
 
@@ -545,5 +692,63 @@ mod tests {
         let db = Database::open(palace.to_str().unwrap()).unwrap();
         let err = index_directory(&db, "/no/such/mempalace/src", None).unwrap_err();
         assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn indexer_honors_git_info_exclude() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let git_info = repo.join(".git").join("info");
+        let ignored_dir = repo.join("ignored_dir");
+        std::fs::create_dir_all(&git_info).unwrap();
+        std::fs::create_dir_all(&ignored_dir).unwrap();
+
+        std::fs::write(
+            git_info.join("exclude"),
+            "# local exclude\nsecret.rs\nignored_dir/\n*.tmp.md\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join(".gitignore"), "gitignored.rs\n").unwrap();
+
+        std::fs::write(repo.join("keep.rs"), "fn keep() {}").unwrap();
+        std::fs::write(repo.join("secret.rs"), "fn secret() {}").unwrap();
+        std::fs::write(ignored_dir.join("nested.rs"), "fn nested() {}").unwrap();
+        std::fs::write(repo.join("notes.tmp.md"), "# temp notes").unwrap();
+        std::fs::write(repo.join("gitignored.rs"), "fn ignored() {}").unwrap();
+
+        let palace = tmp.path().join("palace");
+        let db = Database::open(palace.to_str().unwrap()).unwrap();
+        let n = index_directory(&db, repo.to_str().unwrap(), None).unwrap();
+        assert_eq!(n, 1, "only keep.rs should be indexed");
+        assert_eq!(db.get_drawer_count(), 1);
+    }
+
+    #[test]
+    fn indexer_skips_dot_worktrees_and_claude_worktrees() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let dot_wt = repo.join(".worktrees").join("feat-branch");
+        let claude_wt = repo.join(".claude").join("worktrees").join("agent-1");
+        std::fs::create_dir_all(&dot_wt).unwrap();
+        std::fs::create_dir_all(&claude_wt).unwrap();
+
+        std::fs::write(repo.join("main.rs"), "fn main() {}").unwrap();
+        std::fs::write(dot_wt.join("dup.rs"), "fn dup() {}").unwrap();
+        std::fs::write(claude_wt.join("dup2.rs"), "fn dup2() {}").unwrap();
+        std::fs::write(repo.join(".claude").join("notes.md"), "# claude notes").unwrap();
+
+        let palace = tmp.path().join("palace");
+        let db = Database::open(palace.to_str().unwrap()).unwrap();
+        let n = index_directory(&db, repo.to_str().unwrap(), None).unwrap();
+        assert_eq!(n, 1, "only main.rs should be indexed from repo root");
+
+        // Also verify indexing .claude directly skips .claude/worktrees
+        let palace2 = tmp.path().join("palace2");
+        let db2 = Database::open(palace2.to_str().unwrap()).unwrap();
+        let n2 = index_directory(&db2, repo.join(".claude").to_str().unwrap(), None).unwrap();
+        assert_eq!(
+            n2, 1,
+            "notes.md should be indexed while .claude/worktrees is skipped"
+        );
     }
 }

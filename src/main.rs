@@ -1,3 +1,4 @@
+mod audit_export;
 mod db;
 mod embed;
 mod hallways;
@@ -12,10 +13,17 @@ mod profile;
 mod validate;
 mod wal;
 
-use crate::log::log;
+use std::fmt;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{bail, Context, Result};
 use rusqlite::ffi::sqlite3_auto_extension;
 use sqlite_vec::sqlite3_vec_init;
 
+use crate::log::log;
+
+#[allow(unsafe_code)] // FFI: sqlite3_auto_extension registers the bundled sqlite-vec C entry point
 fn register_sqlite_vec() {
     unsafe {
         sqlite3_auto_extension(Some(std::mem::transmute::<
@@ -38,10 +46,25 @@ fn get_palace_dir() -> String {
     })
 }
 
+/// CLI argument error that exits with code 2 (usage/flag error).
+#[derive(Debug)]
+struct BadArgs {
+    message: String,
+    show_usage: bool,
+}
+
+impl fmt::Display for BadArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BadArgs {}
+
 /// What the process should do, derived from `argv[1]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Cli {
-    Serve,
+    Serve { light: bool },
     Help,
     Version,
     Info,
@@ -50,17 +73,43 @@ enum Cli {
     Search,
     ImportPalace,
     Reindex,
+    Audit { json: bool },
+    Export { dir: String },
+}
+
+fn parse_audit_args(rest: &[String]) -> std::result::Result<Cli, String> {
+    match rest {
+        [] => Ok(Cli::Audit { json: false }),
+        [flag] if flag == "--json" => Ok(Cli::Audit { json: true }),
+        [extra, ..] => Err(format!("unknown option: {extra}")),
+    }
+}
+
+fn parse_export_args(rest: &[String]) -> std::result::Result<Cli, String> {
+    match rest {
+        [] => Err("Usage: mempalace-mcp export <dir>".to_string()),
+        [flag, ..] if flag.starts_with('-') => Err(format!("unknown option: {flag}")),
+        [dir] => Ok(Cli::Export { dir: dir.clone() }),
+        [_, extra, ..] => Err(format!("unexpected argument: {extra}")),
+    }
 }
 
 /// Map `argv` to a CLI action.
 ///
-/// `Serve` is returned only when no subcommand is given. Any unknown flag or
-/// command is an error, so a typo can never silently start the stdio server
-/// and look like a hang.
-fn parse_command(args: &[String]) -> Result<Cli, String> {
-    let subcommand = args.get(1).map(String::as_str).unwrap_or("");
+/// `Serve` is returned only when no subcommand (or `--light`) is given. Any
+/// unknown flag or command is an error, so a typo can never silently start the
+/// stdio server and look like a hang.
+fn parse_command(args: &[String]) -> std::result::Result<Cli, String> {
+    let subcommand = args.get(1).map_or("", String::as_str);
+    let rest = args.get(2..).unwrap_or(&[]);
     let cli = match subcommand {
-        "" => Cli::Serve,
+        "" => Cli::Serve { light: false },
+        "--light" => {
+            if let Some(extra) = rest.first() {
+                return Err(format!("unknown option: {extra}"));
+            }
+            Cli::Serve { light: true }
+        }
         "-h" | "--help" | "-help" | "help" => Cli::Help,
         "-V" | "--version" => Cli::Version,
         "--info" | "info" => Cli::Info,
@@ -69,6 +118,8 @@ fn parse_command(args: &[String]) -> Result<Cli, String> {
         "search" => Cli::Search,
         "import-palace" => Cli::ImportPalace,
         "reindex" => Cli::Reindex,
+        "audit" => return parse_audit_args(rest),
+        "export" => return parse_export_args(rest),
         other if other.starts_with('-') => return Err(format!("unknown option: {other}")),
         other => return Err(format!("unknown command: {other}")),
     };
@@ -80,8 +131,9 @@ fn usage() -> String {
 MemPalace — local memory palace for agents (MCP stdio server + CLI)
 
 Usage:
-  mempalace-mcp
+  mempalace-mcp [--light]
       Run the MCP stdio server (default when no subcommand is given).
+      --light exposes the 4-tool core subset (memory, recall, context, status).
 
   mempalace-mcp <command> [options]
 
@@ -95,8 +147,11 @@ Commands:
                         [--db <path>] [--full]
   import-palace <db>    Import an existing palace database
   reindex               Backfill missing vector embeddings
+  audit [--json]        Audit palace health across all layers
+  export <dir>          Export live drawers as Markdown files
 
 Options:
+  --light               Start MCP stdio server in 4-tool light mode
   -h, -help, --help     Show this help and exit
   -V, --version         Show version and exit
 
@@ -107,146 +162,185 @@ Environment:
     .to_string()
 }
 
-fn main() {
-    // Register sqlite-vec BEFORE any connection is opened
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("mempalace-mcp: {err:#}");
+            if let Some(bad) = err.downcast_ref::<BadArgs>() {
+                if bad.show_usage {
+                    eprintln!();
+                    eprint!("{}", usage());
+                }
+                return ExitCode::from(2);
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<()> {
+    // Register sqlite-vec BEFORE any connection is opened.
     register_sqlite_vec();
 
     let args: Vec<String> = std::env::args().collect();
-
-    let command = match parse_command(&args) {
-        Ok(command) => command,
-        Err(message) => {
-            eprintln!("mempalace-mcp: {message}");
-            eprintln!();
-            eprint!("{}", usage());
-            std::process::exit(2);
-        }
-    };
+    let command = parse_command(&args).map_err(|message| BadArgs {
+        message,
+        show_usage: true,
+    })?;
 
     match command {
         Cli::Help => print!("{}", usage()),
-
         Cli::Version => println!("mempalace-mcp {}", env!("CARGO_PKG_VERSION")),
-
-        Cli::Info => {
-            let dir = get_palace_dir();
-            let db = db::Database::open(&dir).expect("Failed to open database");
-            let count = db.get_drawer_count();
-            println!("MemPalace v3.1.0 (Rust)");
-            println!("Palace dir: {dir}");
-            println!("Total drawers: {count}");
-        }
-
-        Cli::Index => {
-            let _writer_guard = lock::try_acquire(&get_palace_dir())
-                .expect("writer lock busy: another mempalace process is writing");
-            // index <directory>
-            let target_dir = args.get(2).expect("Usage: mempalace index <directory>");
-            let palace_dir = get_palace_dir();
-            let db = db::Database::open(&palace_dir).expect("Failed to open database");
-            let embedder = embed::try_load_embedder();
-            log!("info", "Indexing: {target_dir}");
-            let count = indexer::index_directory(&db, target_dir, embedder.as_ref())
-                .expect("Indexing failed");
-            println!("Indexed {count} files");
-        }
-
-        Cli::IndexSessions => {
-            let _writer_guard = lock::try_acquire(&get_palace_dir())
-                .expect("writer lock busy: another mempalace process is writing");
-            // index-sessions [--source auto|opencode|codex|grok|zcode] [--db <path>] [--full]
-            let source_raw = args
-                .iter()
-                .position(|a| a == "--source")
-                .and_then(|pos| args.get(pos + 1))
-                .map(String::as_str);
-            let source =
-                import_sessions::normalize_source_arg(source_raw).expect("invalid --source value");
-            let full = args.iter().any(|a| a == "--full");
-            let palace_dir = get_palace_dir();
-            let db = db::Database::open(&palace_dir).expect("Failed to open database");
-            let embedder = embed::try_load_embedder();
-            let mut paths = import_sessions::SourcePaths::resolve();
-            if let Some(pos) = args.iter().position(|a| a == "--db") {
-                let p = args
-                    .get(pos + 1)
-                    .cloned()
-                    .expect("--db requires a path argument");
-                paths.opencode_db = std::path::PathBuf::from(&p);
-                paths.zcode_db = std::path::PathBuf::from(p);
-            }
-            if source == "auto" {
-                let results = import_sessions::import_auto(&db, &paths, embedder.as_ref(), full)
-                    .expect("Session import failed");
-                let total: usize = results.iter().map(|(_, n)| n).sum();
-                for (name, n) in &results {
-                    println!("  {name}: {n} sessions");
-                }
-                println!("Imported {total} sessions (auto)");
-            } else {
-                let (_, count) =
-                    import_sessions::import_one(&db, &source, &paths, embedder.as_ref(), full)
-                        .expect("Session import failed");
-                println!("Imported {count} sessions from {source}");
-            }
-        }
-
-        Cli::Search => {
-            // search <query> [--limit N] [--wing W] [--room R] [--source FILE]
-            let opts = parse_search_args(&args[2..]).unwrap_or_else(|e| {
-                eprintln!("{e}");
-                std::process::exit(2);
-            });
-            let palace_dir = get_palace_dir();
-            let db = db::Database::open(&palace_dir).expect("Failed to open database");
-            let embedder = embed::try_load_embedder();
-            run_search(&db, &opts, embedder.as_ref()).expect("Search failed");
-        }
-
-        Cli::ImportPalace => {
-            let _writer_guard = lock::try_acquire(&get_palace_dir())
-                .expect("writer lock busy: another mempalace process is writing");
-            // import-palace <source_path>
-            let source_path = args
-                .get(2)
-                .expect("Usage: mempalace import-palace <source_palace.db>");
-            let palace_dir = get_palace_dir();
-            let db = db::Database::open(&palace_dir).expect("Failed to open database");
-            log!("info", "Importing palace from: {source_path}");
-            let (drawers, triples) =
-                import_palace::import_palace(&db, source_path).expect("Palace import failed");
-            println!("Imported {drawers} drawers, {triples} triples");
-        }
-
-        Cli::Reindex => {
-            let _writer_guard = lock::try_acquire(&get_palace_dir())
-                .expect("writer lock busy: another mempalace process is writing");
-            // reindex — backfill vector embeddings for all drawers missing them
-            let palace_dir = get_palace_dir();
-            let db = db::Database::open(&palace_dir).expect("Failed to open database");
-            match embed::try_load_embedder() {
-                Some(embedder) => {
-                    log!("info", "Backfilling embeddings...");
-                    let (total, embedded, failed) =
-                        db.backfill_embeddings(&embedder).expect("Backfill failed");
-                    println!("Backfill complete: {embedded}/{total} embedded, {failed} failed");
-                }
-                None => {
-                    log!("error", "no embedder found — cannot reindex");
-                    std::process::exit(1);
-                }
-            }
-        }
-
-        // Default: MCP stdio server
-        Cli::Serve => {
-            let palace_dir = get_palace_dir();
-            let db = db::Database::open(&palace_dir).expect("Failed to open database");
-            let embedder = embed::try_load_embedder();
-            let server = mcp::Server::new(&db, embedder);
-            server.run_stdio();
-        }
+        Cli::Info => cmd_info()?,
+        Cli::Index => cmd_index(&args)?,
+        Cli::IndexSessions => cmd_index_sessions(&args)?,
+        Cli::Search => cmd_search(&args)?,
+        Cli::ImportPalace => cmd_import_palace(&args)?,
+        Cli::Reindex => cmd_reindex()?,
+        Cli::Audit { json } => cmd_audit(json)?,
+        Cli::Export { dir } => cmd_export(&dir)?,
+        Cli::Serve { light } => cmd_serve(light)?,
     }
+    Ok(())
+}
+
+fn open_palace() -> Result<(String, db::Database)> {
+    let dir = get_palace_dir();
+    let db = db::Database::open(&dir).context("failed to open palace database")?;
+    Ok((dir, db))
+}
+
+fn flag_value(args: &[String], flag: &str) -> Result<Option<String>> {
+    let Some(pos) = args.iter().position(|a| a == flag) else {
+        return Ok(None);
+    };
+    let value = args
+        .get(pos + 1)
+        .with_context(|| format!("{flag} requires a value"))?;
+    Ok(Some(value.clone()))
+}
+
+fn cmd_info() -> Result<()> {
+    let (dir, db) = open_palace()?;
+    let count = db.get_drawer_count();
+    println!("MemPalace v{} (Rust)", env!("CARGO_PKG_VERSION"));
+    println!("Palace dir: {dir}");
+    println!("Total drawers: {count}");
+    Ok(())
+}
+
+fn cmd_index(args: &[String]) -> Result<()> {
+    let _writer_guard = lock::try_acquire(&get_palace_dir())?;
+    let target_dir = args.get(2).context("Usage: mempalace index <directory>")?;
+    let (_, db) = open_palace()?;
+    let embedder = embed::try_load_embedder();
+    log!("info", "Indexing: {target_dir}");
+    let count =
+        indexer::index_directory(&db, target_dir, embedder.as_ref()).context("indexing failed")?;
+    println!("Indexed {count} files");
+    Ok(())
+}
+
+fn cmd_index_sessions(args: &[String]) -> Result<()> {
+    let _writer_guard = lock::try_acquire(&get_palace_dir())?;
+    let source_raw = flag_value(args, "--source")?;
+    let source = import_sessions::normalize_source_arg(source_raw.as_deref())
+        .context("invalid --source value")?;
+    let full = args.iter().any(|a| a == "--full");
+    let mut paths = import_sessions::SourcePaths::resolve();
+    if let Some(db_path) = flag_value(args, "--db")? {
+        paths.opencode_db = PathBuf::from(&db_path);
+        paths.zcode_db = PathBuf::from(db_path);
+    }
+
+    let (_, db) = open_palace()?;
+    let embedder = embed::try_load_embedder();
+    if source == "auto" {
+        let results = import_sessions::import_auto(&db, &paths, embedder.as_ref(), full)
+            .context("session import failed")?;
+        let total: usize = results.iter().map(|(_, n)| n).sum();
+        for (name, n) in &results {
+            println!("  {name}: {n} sessions");
+        }
+        println!("Imported {total} sessions (auto)");
+    } else {
+        let (_, count) = import_sessions::import_one(&db, &source, &paths, embedder.as_ref(), full)
+            .context("session import failed")?;
+        println!("Imported {count} sessions from {source}");
+    }
+    Ok(())
+}
+
+fn cmd_search(args: &[String]) -> Result<()> {
+    let opts = parse_search_args(&args[2..]).map_err(|message| BadArgs {
+        message,
+        show_usage: false,
+    })?;
+    let (_, db) = open_palace()?;
+    let embedder = embed::try_load_embedder();
+    run_search(&db, &opts, embedder.as_ref()).context("search failed")
+}
+
+fn cmd_import_palace(args: &[String]) -> Result<()> {
+    let _writer_guard = lock::try_acquire(&get_palace_dir())?;
+    let source_path = args
+        .get(2)
+        .context("Usage: mempalace import-palace <source_palace.db>")?;
+    let (_, db) = open_palace()?;
+    log!("info", "Importing palace from: {source_path}");
+    let (drawers, triples) =
+        import_palace::import_palace(&db, source_path).context("palace import failed")?;
+    println!("Imported {drawers} drawers, {triples} triples");
+    Ok(())
+}
+
+fn cmd_reindex() -> Result<()> {
+    let _writer_guard = lock::try_acquire(&get_palace_dir())?;
+    let (_, db) = open_palace()?;
+    let Some(embedder) = embed::try_load_embedder() else {
+        log!("error", "no embedder found — cannot reindex");
+        bail!("no embedder found — cannot reindex");
+    };
+    log!("info", "Backfilling embeddings...");
+    let (total, written, failed) = db
+        .backfill_embeddings(&embedder)
+        .context("backfill failed")?;
+    println!("Backfill complete: {written}/{total} embedded, {failed} failed");
+    Ok(())
+}
+
+fn cmd_audit(json: bool) -> Result<()> {
+    let (_, db) = open_palace()?;
+    let report = audit_export::audit_palace(&db).context("audit failed")?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", audit_export::format_audit_text(&report));
+    }
+    Ok(())
+}
+
+fn cmd_export(dir: &str) -> Result<()> {
+    let (_, db) = open_palace()?;
+    let summary =
+        audit_export::export_markdown(&db, std::path::Path::new(dir)).context("export failed")?;
+    println!(
+        "Exported {} drawers to {} file(s) in {dir}",
+        summary.drawers_exported, summary.files_written
+    );
+    Ok(())
+}
+
+fn cmd_serve(light: bool) -> Result<()> {
+    let (_, db) = open_palace()?;
+    let embedder = embed::try_load_embedder();
+    if light {
+        log!("info", "Starting MCP stdio server (--light)");
+    }
+    let server = mcp::Server::with_light(&db, embedder, light);
+    server.run_stdio();
+    Ok(())
 }
 
 // ── CLI search (Phase 27) ─────────────────────────────────────────────────────
@@ -260,7 +354,7 @@ pub struct SearchOpts {
 }
 
 /// Parse `search` subcommand flags. Query is the first positional arg.
-fn parse_search_args(args: &[String]) -> Result<SearchOpts, String> {
+fn parse_search_args(args: &[String]) -> std::result::Result<SearchOpts, String> {
     let mut query: Option<String> = None;
     let mut limit = 5usize;
     let mut wing = None;
@@ -321,46 +415,45 @@ fn run_search(
     opts: &SearchOpts,
     embedder: Option<&embed::Embedder>,
 ) -> anyhow::Result<()> {
-    let result = db.search_filtered(
-        &opts.query,
-        opts.limit,
-        0,
-        opts.wing.as_deref(),
-        opts.room.as_deref(),
-        None,
-        None,
-        opts.source_file.as_deref(),
-        0.0,
+    let result = db.search_typed(
+        &db::SearchQuery {
+            query: &opts.query,
+            limit: opts.limit,
+            wing: opts.wing.as_deref(),
+            room: opts.room.as_deref(),
+            source_file: opts.source_file.as_deref(),
+            ..Default::default()
+        },
         embedder,
-        "relevance",
-        false,
     )?;
     print!("{}", format_search_results(&result));
     Ok(())
 }
 
-/// Format a `db.search` JSON response as plain text, one block per hit.
-fn format_search_results(result: &serde_json::Value) -> String {
+/// Format a `db.search_typed` response as plain text, one block per hit.
+fn format_search_results(result: &db::SearchResponse) -> String {
     use std::fmt::Write as _;
-    let total = result.get("total").and_then(|t| t.as_u64()).unwrap_or(0);
-    let Some(results) = result.get("results").and_then(|r| r.as_array()) else {
-        return String::new();
-    };
-    if results.is_empty() {
-        return format!("No results ({total} total drawers matched nothing).\n");
+    if result.results.is_empty() {
+        return format!(
+            "No results ({} total drawers matched nothing).\n",
+            result.total
+        );
     }
 
     let mut out = String::new();
-    for (i, hit) in results.iter().enumerate() {
-        let wing = hit.get("wing").and_then(|v| v.as_str()).unwrap_or("?");
-        let room = hit.get("room").and_then(|v| v.as_str()).unwrap_or("?");
-        let filed_at = hit.get("filed_at").and_then(|v| v.as_str()).unwrap_or("?");
-        let id = hit.get("id").and_then(|v| v.as_str()).unwrap_or("?");
-        let content = hit.get("content").and_then(|v| v.as_str()).unwrap_or("");
-        let snippet: String = content.chars().take(160).collect();
-        let _ = writeln!(out, "#{} [{}] {}/{} ({})", i + 1, id, wing, room, filed_at);
+    for (i, hit) in result.results.iter().enumerate() {
+        let snippet: String = hit.content.chars().take(160).collect();
+        let _ = writeln!(
+            out,
+            "#{} [{}] {}/{} ({})",
+            i + 1,
+            hit.id,
+            hit.wing,
+            hit.room,
+            hit.filed_at
+        );
         let _ = writeln!(out, "  {snippet}");
-        if let Some(sim) = hit.get("similarity").and_then(|v| v.as_f64()) {
+        if let Some(sim) = hit.similarity {
             let _ = writeln!(out, "  similarity: {sim:.3}");
         }
     }
@@ -402,7 +495,17 @@ mod tests {
 
     #[test]
     fn test_parse_command_serves_only_with_no_subcommand() {
-        assert_eq!(parse_command(&argv(&[])), Ok(Cli::Serve));
+        assert_eq!(parse_command(&argv(&[])), Ok(Cli::Serve { light: false }));
+    }
+
+    #[test]
+    fn parse_command_serve_light_flag() {
+        assert_eq!(parse_command(&argv(&[])), Ok(Cli::Serve { light: false }));
+        assert_eq!(
+            parse_command(&argv(&["--light"])),
+            Ok(Cli::Serve { light: true })
+        );
+        assert!(parse_command(&argv(&["--light", "--bogus"])).is_err());
     }
 
     #[test]
@@ -419,6 +522,28 @@ mod tests {
         for (flag, expected) in cases {
             assert_eq!(parse_command(&argv(&[flag])), Ok(expected), "{flag}");
         }
+    }
+
+    #[test]
+    fn parse_command_audit_and_export() {
+        assert_eq!(
+            parse_command(&argv(&["audit"])),
+            Ok(Cli::Audit { json: false })
+        );
+        assert_eq!(
+            parse_command(&argv(&["audit", "--json"])),
+            Ok(Cli::Audit { json: true })
+        );
+        assert!(parse_command(&argv(&["audit", "--bogus"])).is_err());
+        assert!(parse_command(&argv(&["audit", "--json", "--extra"])).is_err());
+
+        assert_eq!(
+            parse_command(&argv(&["export", "/tmp/out"])),
+            Ok(Cli::Export { dir: s("/tmp/out") })
+        );
+        assert!(parse_command(&argv(&["export"])).is_err());
+        assert!(parse_command(&argv(&["export", "--bogus"])).is_err());
+        assert!(parse_command(&argv(&["export", "/tmp/out", "extra"])).is_err());
     }
 
     #[test]
@@ -442,8 +567,11 @@ mod tests {
             "index-sessions",
             "import-palace",
             "reindex",
+            "audit",
+            "export",
             "help",
             "--version",
+            "--light",
             "MEMPALACE_PALACE_PATH",
         ] {
             assert!(usage.contains(word), "usage is missing {word:?}:\n{usage}");
@@ -488,17 +616,39 @@ mod tests {
 
     #[test]
     fn test_format_search_results_prints_ranked_hits() {
-        let result = serde_json::json!({
-            "total": 2,
-            "results": [
-                {"id": "a1", "wing": "codex", "room": "login-fix",
-                 "filed_at": "2026-08-01 10:00:00", "similarity": 0.91,
-                 "content": "Fixed the token refresh path in the login flow."},
-                {"id": "b2", "wing": "opencode", "room": "misc",
-                 "filed_at": "2026-08-02 09:00:00",
-                 "content": "Unrelated note about something else entirely."}
-            ]
-        });
+        let result = db::SearchResponse {
+            total: 2,
+            limit: 10,
+            offset: 0,
+            results: vec![
+                db::SearchHit {
+                    id: s("a1"),
+                    wing: s("codex"),
+                    room: s("login-fix"),
+                    filed_at: s("2026-08-01 10:00:00"),
+                    similarity: Some(0.91),
+                    content: s("Fixed the token refresh path in the login flow."),
+                    source_file: None,
+                    rank: 1.0,
+                    distance: None,
+                    expired: None,
+                    possibly_superseded_by: None,
+                },
+                db::SearchHit {
+                    id: s("b2"),
+                    wing: s("opencode"),
+                    room: s("misc"),
+                    filed_at: s("2026-08-02 09:00:00"),
+                    similarity: None,
+                    content: s("Unrelated note about something else entirely."),
+                    source_file: None,
+                    rank: 0.5,
+                    distance: None,
+                    expired: None,
+                    possibly_superseded_by: None,
+                },
+            ],
+        };
         let out = format_search_results(&result);
         let a1_pos = out
             .find("#1 [a1] codex/login-fix (2026-08-01 10:00:00)")
@@ -513,7 +663,12 @@ mod tests {
 
     #[test]
     fn test_format_search_results_empty_shows_no_hits() {
-        let result = serde_json::json!({"total": 42, "results": []});
+        let result = db::SearchResponse {
+            total: 42,
+            limit: 10,
+            offset: 0,
+            results: vec![],
+        };
         let out = format_search_results(&result);
         assert!(out.contains("No results"));
     }
@@ -552,25 +707,19 @@ mod tests {
         };
         // Capture output by formatting what run_search would print.
         let result = db
-            .search_filtered(
-                &opts.query,
-                opts.limit,
-                0,
+            .search_typed(
+                &db::SearchQuery {
+                    query: &opts.query,
+                    limit: opts.limit,
+                    ..Default::default()
+                },
                 None,
-                None,
-                None,
-                None,
-                None,
-                0.0,
-                None,
-                "relevance",
-                false,
             )
             .unwrap();
         let out = format_search_results(&result);
         let target_pos = out
             .find("zcode adapter")
-            .unwrap_or_else(|| panic!("no target hit; raw result: {result}"));
+            .unwrap_or_else(|| panic!("no target hit; raw result: {result:?}"));
         let other_pos = out.find("gardening").unwrap_or(usize::MAX);
         assert!(target_pos < other_pos || other_pos == usize::MAX);
         assert!(out.contains("w/target"));

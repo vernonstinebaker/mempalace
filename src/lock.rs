@@ -20,6 +20,8 @@ pub fn try_acquire(dir: &str) -> Result<WriteGuard> {
         .read(true)
         .write(true)
         .open(&path)?;
+    // FFI call to `libc::flock` on a valid open file descriptor requires `unsafe`.
+    #[allow(unsafe_code)]
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
         return Err(anyhow!(

@@ -1,8 +1,30 @@
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
-use serde_json::{json, Value};
+use serde::Serialize;
 
 use crate::db::Database;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Hallway {
+    pub id: String,
+    pub wing: String,
+    pub entity_a: String,
+    pub entity_b: String,
+    pub co_occurrence_count: i64,
+    pub rooms: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HallwayListResult {
+    pub hallways: Vec<Hallway>,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeleteHallwayResult {
+    pub success: bool,
+    pub deleted: String,
+}
 
 const ENTITY_STOP: &[&str] = &[
     "a", "an", "the", "tmp", "and", "or", "for", "to", "of", "in", "on", "at", "by", "is", "it",
@@ -120,7 +142,7 @@ pub fn record_hallways(db: &Database, wing: &str, room: &str, content: &str) -> 
 }
 
 fn upsert_pair(db: &Database, wing: &str, room: &str, a: &str, b: &str) -> Result<()> {
-    let id = format!("hall_{}_{}_{}", wing, a, b);
+    let id = format!("hall_{wing}_{a}_{b}");
     let existing: Option<String> = db
         .conn
         .query_row(
@@ -166,7 +188,7 @@ fn maybe_auto_tunnels(db: &Database, wing: &str, room: &str, entities: &[String]
             .optional()?;
         if let Some((other_wing, rooms_json)) = other {
             let rooms: Vec<String> = serde_json::from_str(&rooms_json).unwrap_or_default();
-            let other_room = rooms.first().map(|s| s.as_str()).unwrap_or("general");
+            let other_room = rooms.first().map_or("general", String::as_str);
             let _ = db.create_tunnel(
                 wing,
                 room,
@@ -179,7 +201,18 @@ fn maybe_auto_tunnels(db: &Database, wing: &str, room: &str, entities: &[String]
     Ok(())
 }
 
-pub fn list_hallways(db: &Database, wing: Option<&str>) -> Result<Value> {
+fn row_to_hallway(r: &rusqlite::Row<'_>) -> rusqlite::Result<Hallway> {
+    Ok(Hallway {
+        id: r.get(0)?,
+        wing: r.get(1)?,
+        entity_a: r.get(2)?,
+        entity_b: r.get(3)?,
+        co_occurrence_count: r.get(4)?,
+        rooms: r.get(5)?,
+    })
+}
+
+pub fn list_hallways_typed(db: &Database, wing: Option<&str>) -> Result<HallwayListResult> {
     let sql = match wing {
         Some(_) => {
             "SELECT id, wing, entity_a, entity_b, co_occurrence_count, rooms FROM hallways WHERE wing=?1 ORDER BY co_occurrence_count DESC"
@@ -189,45 +222,34 @@ pub fn list_hallways(db: &Database, wing: Option<&str>) -> Result<Value> {
         }
     };
     let mut stmt = db.conn.prepare(sql)?;
-    let rows: Vec<Value> = match wing {
+    let rows: Vec<Hallway> = match wing {
         Some(w) => stmt
-            .query_map(params![w], |r| {
-                Ok(json!({
-                    "id": r.get::<_, String>(0)?,
-                    "wing": r.get::<_, String>(1)?,
-                    "entity_a": r.get::<_, String>(2)?,
-                    "entity_b": r.get::<_, String>(3)?,
-                    "co_occurrence_count": r.get::<_, i64>(4)?,
-                    "rooms": r.get::<_, Option<String>>(5)?,
-                }))
-            })?
-            .filter_map(|r| r.ok())
+            .query_map(params![w], row_to_hallway)?
+            .filter_map(Result::ok)
             .collect(),
         None => stmt
-            .query_map([], |r| {
-                Ok(json!({
-                    "id": r.get::<_, String>(0)?,
-                    "wing": r.get::<_, String>(1)?,
-                    "entity_a": r.get::<_, String>(2)?,
-                    "entity_b": r.get::<_, String>(3)?,
-                    "co_occurrence_count": r.get::<_, i64>(4)?,
-                    "rooms": r.get::<_, Option<String>>(5)?,
-                }))
-            })?
-            .filter_map(|r| r.ok())
+            .query_map([], row_to_hallway)?
+            .filter_map(Result::ok)
             .collect(),
     };
-    Ok(json!({"hallways": rows, "count": rows.len()}))
+    let count = rows.len();
+    Ok(HallwayListResult {
+        hallways: rows,
+        count,
+    })
 }
 
-pub fn delete_hallway(db: &Database, id: &str) -> Result<Value> {
+pub fn delete_hallway_typed(db: &Database, id: &str) -> Result<DeleteHallwayResult> {
     let n = db
         .conn
         .execute("DELETE FROM hallways WHERE id=?1", params![id])?;
     if n == 0 {
         return Err(anyhow::anyhow!("HallwayNotFound"));
     }
-    Ok(json!({"success": true, "deleted": id}))
+    Ok(DeleteHallwayResult {
+        success: true,
+        deleted: id.to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -283,8 +305,8 @@ mod tests {
             None,
         )
         .unwrap();
-        let list = list_hallways(&db, Some("code")).unwrap();
-        assert!(list["count"].as_u64().unwrap() >= 1);
+        let list = list_hallways_typed(&db, Some("code")).unwrap();
+        assert!(list.count >= 1);
     }
 
     #[test]
@@ -294,9 +316,8 @@ mod tests {
             .unwrap();
         db.add_drawer("code", "r2", "https://ex.com/a src/db.rs", None, "t", None)
             .unwrap();
-        let list = list_hallways(&db, Some("code")).unwrap();
-        let arr = list["hallways"].as_array().unwrap();
-        assert!(arr[0]["co_occurrence_count"].as_i64().unwrap() >= 2);
+        let list = list_hallways_typed(&db, Some("code")).unwrap();
+        assert!(list.hallways[0].co_occurrence_count >= 2);
     }
 
     #[test]
@@ -304,11 +325,9 @@ mod tests {
         let (_dir, db) = test_db();
         db.add_drawer("code", "r", "https://z.com src/a.rs", None, "t", None)
             .unwrap();
-        let list = list_hallways(&db, None).unwrap();
-        let h = &list["hallways"].as_array().unwrap()[0];
-        let a = h["entity_a"].as_str().unwrap();
-        let b = h["entity_b"].as_str().unwrap();
-        assert!(a <= b);
+        let list = list_hallways_typed(&db, None).unwrap();
+        let h = &list.hallways[0];
+        assert!(h.entity_a <= h.entity_b);
     }
 
     #[test]
@@ -318,9 +337,9 @@ mod tests {
             .unwrap();
         db.add_drawer("wb", "r", "https://b.com src/b.rs", None, "t", None)
             .unwrap();
-        let list = list_hallways(&db, Some("wa")).unwrap();
-        for h in list["hallways"].as_array().unwrap() {
-            assert_eq!(h["wing"], "wa");
+        let list = list_hallways_typed(&db, Some("wa")).unwrap();
+        for h in &list.hallways {
+            assert_eq!(h.wing, "wa");
         }
     }
 
@@ -329,11 +348,10 @@ mod tests {
         let (_dir, db) = test_db();
         db.add_drawer("code", "r", "https://a.com src/a.rs", None, "t", None)
             .unwrap();
-        let list = list_hallways(&db, None).unwrap();
-        let id = list["hallways"][0]["id"].as_str().unwrap();
-        delete_hallway(&db, id).unwrap();
-        let list2 = list_hallways(&db, None).unwrap();
-        assert_eq!(list2["count"], 0);
+        let list = list_hallways_typed(&db, None).unwrap();
+        delete_hallway_typed(&db, &list.hallways[0].id).unwrap();
+        let list2 = list_hallways_typed(&db, None).unwrap();
+        assert_eq!(list2.count, 0);
     }
 
     #[test]
@@ -344,7 +362,7 @@ mod tests {
         db.add_drawer("wb", "rb", "https://shared.com src/b.rs", None, "t", None)
             .unwrap();
         let tunnels = db.list_tunnels(None).unwrap();
-        assert!(tunnels["count"].as_u64().unwrap() >= 1);
+        assert!(tunnels.count >= 1);
     }
 
     #[test]
@@ -364,7 +382,7 @@ mod tests {
         )
         .unwrap();
         let tunnels = db.list_tunnels(None).unwrap();
-        assert_eq!(tunnels["count"].as_u64().unwrap(), 1);
+        assert_eq!(tunnels.count, 1);
     }
 
     #[test]
@@ -373,6 +391,6 @@ mod tests {
         db.add_drawer("wa", "ra", "https://only.com src/a.rs", None, "t", None)
             .unwrap();
         let tunnels = db.list_tunnels(None).unwrap();
-        assert_eq!(tunnels["count"], 0);
+        assert_eq!(tunnels.count, 0);
     }
 }

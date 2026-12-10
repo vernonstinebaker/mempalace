@@ -1,16 +1,463 @@
 use anyhow::{anyhow, Result};
 use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension};
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::embed::Embedder;
 use crate::log::log;
 
-// Type aliases for search result tuples (reduces type_complexity)
-type FtsResultRow = (String, String, String, String, String, Option<String>, f64);
-type FtsRawRow = (String, String, String, String, String, Option<String>);
-type VecResultRow = (String, String, String, String, String, Option<String>, f64);
-type DrawerMeta = (String, String, String, Option<String>, Option<String>);
+pub type BackfillCounts = (usize, usize, usize);
+pub type Taxonomy = BTreeMap<String, BTreeMap<String, i64>>;
+
+#[derive(Default)]
+struct BackfillLogState {
+    embed_err_logged: bool,
+    vec_err_logged: bool,
+}
+
+/// Typed domain errors for `MemPalace` storage operations.
+#[derive(Debug)]
+#[allow(dead_code)] // Variants consumed by Phase 31 MCP/CLI error mapping
+pub enum PalaceError {
+    DrawerNotFound(String),
+    PalaceLocked(String),
+    InvalidInput(String),
+    EmbedderMismatch { expected: String, actual: String },
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for PalaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DrawerNotFound(id) => write!(f, "DrawerNotFound: {id}"),
+            Self::PalaceLocked(msg) => write!(f, "PalaceLocked: {msg}"),
+            Self::InvalidInput(msg) => write!(f, "InvalidInput: {msg}"),
+            Self::EmbedderMismatch { expected, actual } => write!(
+                f,
+                "EmbedderMismatch: palace was embedded with {expected}, but current embedder is {actual}"
+            ),
+            Self::Other(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for PalaceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Other(e) => Some(e.as_ref()),
+            Self::DrawerNotFound(_)
+            | Self::PalaceLocked(_)
+            | Self::InvalidInput(_)
+            | Self::EmbedderMismatch { .. } => None,
+        }
+    }
+}
+
+/// Ranking mode for search queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SortMode {
+    #[default]
+    Relevance,
+    Recency,
+    Hybrid,
+}
+
+impl SortMode {
+    #[cfg(test)]
+    pub fn parse(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "recency" => Self::Recency,
+            "hybrid" => Self::Hybrid,
+            _ => Self::Relevance,
+        }
+    }
+}
+
+/// Typed search request passed to `Database::search_typed`.
+#[derive(Debug, Clone, Default)]
+pub struct SearchQuery<'a> {
+    pub query: &'a str,
+    pub limit: usize,
+    pub offset: usize,
+    pub wing: Option<&'a str>,
+    pub room: Option<&'a str>,
+    pub filed_after: Option<&'a str>,
+    pub filed_before: Option<&'a str>,
+    pub source_file: Option<&'a str>,
+    pub max_distance: Option<f64>,
+    pub sort_by: SortMode,
+    pub include_expired: bool,
+}
+
+/// Single search hit returned by `Database::search_typed`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchHit {
+    pub id: String,
+    pub wing: String,
+    pub room: String,
+    pub content: String,
+    pub filed_at: String,
+    pub source_file: Option<String>,
+    pub rank: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distance: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub similarity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expired: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub possibly_superseded_by: Option<String>,
+}
+
+/// Paginated search response returned by `Database::search_typed`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchResponse {
+    pub results: Vec<SearchHit>,
+    pub total: usize,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+/// Audit log entry stored in the palace `SQLite` `audit_log` table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(dead_code)] // Consumed by Phase 31 MCP wal_log migration
+pub struct AuditEntry {
+    pub timestamp: u64,
+    pub datetime: String,
+    pub operation: String,
+    pub params: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Vec0Health {
+    pub drawer_count: i64,
+    pub embedded_count: i64,
+    pub gap: i64,
+    pub gap_pct: f64,
+    pub vector_disabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DuplicateMatch {
+    pub id: String,
+    pub wing: String,
+    pub room: String,
+    pub content: String,
+    pub similarity: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DuplicateCheckResult {
+    pub is_duplicate: bool,
+    pub matches: Vec<DuplicateMatch>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CheckpointItem {
+    #[serde(default)]
+    pub wing: String,
+    #[serde(default)]
+    pub room: String,
+    #[serde(default)]
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckpointAdded {
+    pub index: usize,
+    pub id: String,
+    pub wing: String,
+    pub room: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckpointDuplicate {
+    pub index: usize,
+    pub wing: String,
+    pub room: String,
+    #[serde(rename = "match")]
+    pub matched: Option<DuplicateMatch>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckpointError {
+    pub index: usize,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckpointResult {
+    pub added: Vec<CheckpointAdded>,
+    pub duplicates: Vec<CheckpointDuplicate>,
+    pub errors: Vec<CheckpointError>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeleteBySourceResult {
+    pub success: bool,
+    pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub match_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PurgeExpiredResult {
+    pub success: bool,
+    pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub match_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purged: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncSourceItem {
+    pub id: String,
+    pub source_file: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncSourcesResult {
+    pub success: bool,
+    pub apply: bool,
+    pub kept: usize,
+    pub missing: usize,
+    pub unresolved: Vec<SyncSourceItem>,
+    pub gitignored: usize,
+    pub deleted: usize,
+    pub missing_sample: Vec<SyncSourceItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiaryEntry {
+    pub date: String,
+    pub timestamp: String,
+    pub topic: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiaryEntriesResult {
+    pub entries: Vec<DiaryEntry>,
+    pub total: i64,
+    pub showing: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TraverseEntry {
+    pub room: String,
+    pub wings: Vec<String>,
+    pub count: i64,
+    pub hop: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum TraverseResult {
+    Found {
+        start_room: String,
+        connections: Vec<TraverseEntry>,
+        rooms_visited: i64,
+    },
+    NotFound {
+        error: String,
+        suggestions: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TunnelMatch {
+    pub room: String,
+    pub wings: Vec<String>,
+    pub count: i64,
+    pub recent: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FindTunnelsResult {
+    pub tunnels: Vec<TunnelMatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wing_a: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wing_b: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TopTunnel {
+    pub room: String,
+    pub wings: Vec<String>,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GraphStats {
+    pub total_rooms: i64,
+    pub total_wings: i64,
+    pub total_drawers: i64,
+    pub tunnel_rooms: i64,
+    pub total_edges: i64,
+    pub rooms_per_wing: BTreeMap<String, i64>,
+    pub top_tunnels: Vec<TopTunnel>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RecentDrawer {
+    pub id: String,
+    pub wing: String,
+    pub room: String,
+    pub content: String,
+    pub filed_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExportedTriple {
+    pub subject: String,
+    pub predicate: String,
+    pub object: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_until: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_closet: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExportKgResult {
+    pub triples: Vec<ExportedTriple>,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IntegrityCounts {
+    pub drawers: i64,
+    pub fts_rows: i64,
+    pub embedded: i64,
+    pub triples: i64,
+    pub tunnels: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IntegrityReport {
+    pub healthy: bool,
+    pub counts: IntegrityCounts,
+    pub issues: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExplicitTunnel {
+    pub id: String,
+    pub source_wing: String,
+    pub source_room: String,
+    pub target_wing: String,
+    pub target_room: String,
+    pub label: String,
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ListTunnelsResult {
+    pub tunnels: Vec<ExplicitTunnel>,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FollowedTunnel {
+    pub source_wing: String,
+    pub source_room: String,
+    pub target_wing: String,
+    pub target_room: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FollowTunnelsResult {
+    pub wing: String,
+    pub room: String,
+    pub tunnels: Vec<FollowedTunnel>,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DrawerDetail {
+    pub id: String,
+    pub wing: String,
+    pub room: String,
+    pub content: String,
+    pub source_file: Option<String>,
+    pub filed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DrawerSummary {
+    pub id: String,
+    pub wing: String,
+    pub room: String,
+    pub content_preview: String,
+    pub source_file: Option<String>,
+    pub filed_at: Option<String>,
+    pub authored_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expired: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ListDrawersResult {
+    pub drawers: Vec<DrawerSummary>,
+    pub total: i64,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+/// Internal row returned by FTS and vector queries (includes `expired` from SQL).
+#[derive(Clone)]
+struct RawHit {
+    id: String,
+    wing: String,
+    room: String,
+    content: String,
+    filed_at: String,
+    source_file: Option<String>,
+    score: f64,
+    expired: bool,
+}
+
+struct SearchFilters {
+    sql: String,
+    params: Vec<SqlValue>,
+}
+
+#[allow(clippy::cast_precision_loss)] // Counts/indices are well below 2^52
+fn usize_to_f64(n: usize) -> f64 {
+    n as f64
+}
+
+#[allow(clippy::cast_precision_loss)] // Drawer counts are well below 2^52
+fn gap_pct(gap: i64, total: i64) -> f64 {
+    if total > 0 {
+        (gap as f64 / total as f64) * 100.0
+    } else {
+        0.0
+    }
+}
 
 pub struct Database {
     pub conn: Connection,
@@ -23,7 +470,7 @@ impl Database {
     /// Open a palace. Does NOT acquire the process writer flock — the lock
     /// is taken per mutating operation (see `lock::try_acquire` and the
     /// MCP server's `MUTATING_TOOLS`), so a resident server never starves
-    /// CLI writers. WAL + busy_timeout serialize concurrent writers.
+    /// CLI writers. WAL + `busy_timeout` serialize concurrent writers.
     pub fn open(dir: &str) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
         let db_path = Path::new(dir).join("palace.db");
@@ -34,7 +481,7 @@ impl Database {
              PRAGMA synchronous=NORMAL;
              PRAGMA foreign_keys=OFF;",
         )?;
-        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
 
         let mut db = Self {
             conn,
@@ -87,33 +534,32 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_drawers_wing ON drawers(wing);
             CREATE INDEX IF NOT EXISTS idx_drawers_room ON drawers(room);
             CREATE INDEX IF NOT EXISTS idx_drawers_wing_room ON drawers(wing, room);
+            CREATE INDEX IF NOT EXISTS idx_drawers_filed_at ON drawers(filed_at DESC);
             CREATE INDEX IF NOT EXISTS idx_triples_subject ON triples(subject);
             CREATE INDEX IF NOT EXISTS idx_triples_predicate ON triples(predicate);
             CREATE INDEX IF NOT EXISTS idx_triples_object ON triples(object);",
         )?;
 
+        self.create_aux_tables()?;
+        self.migrate_columns()?;
+        Ok(())
+    }
+
+    fn create_aux_tables(&self) -> Result<()> {
         // vec0 table — ignore if sqlite-vec not loaded
         let _ = self.conn.execute_batch(
             "CREATE VIRTUAL TABLE IF NOT EXISTS vec_drawers USING vec0(embedding float[384]);",
         );
 
-        // Shadow table to track which drawers have been embedded
-        // (vec0 doesn't support reliable rowid point-lookups)
         self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS vec_embedded (rowid INTEGER PRIMARY KEY);",
-        )?;
+            "CREATE TABLE IF NOT EXISTS vec_embedded (rowid INTEGER PRIMARY KEY);
 
-        // Track import state for incremental syncs
-        self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS sync_state (
+            CREATE TABLE IF NOT EXISTS sync_state (
                 source TEXT PRIMARY KEY,
                 last_time_updated INTEGER NOT NULL
-            );",
-        )?;
+            );
 
-        // Explicit cross-wing tunnels
-        self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS tunnels (
+            CREATE TABLE IF NOT EXISTS tunnels (
                 id TEXT PRIMARY KEY,
                 source_wing TEXT NOT NULL,
                 source_room TEXT NOT NULL,
@@ -123,20 +569,9 @@ impl Database {
                 source_drawer_id TEXT,
                 target_drawer_id TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            );",
-        )?;
+            );
 
-        Self::ensure_column(&self.conn, "triples", "source_file", "TEXT")?;
-        Self::ensure_column(&self.conn, "triples", "source_drawer_id", "TEXT")?;
-        Self::ensure_column(&self.conn, "drawers", "authored_at", "DATETIME")?;
-        Self::ensure_column(&self.conn, "drawers", "expires_at", "DATETIME")?;
-        let _ = self.conn.execute(
-            "UPDATE drawers SET authored_at = filed_at WHERE authored_at IS NULL",
-            [],
-        );
-
-        self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS hallways (
+            CREATE TABLE IF NOT EXISTS hallways (
                 id TEXT PRIMARY KEY,
                 wing TEXT NOT NULL,
                 entity_a TEXT NOT NULL,
@@ -145,9 +580,38 @@ impl Database {
                 rooms TEXT,
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(wing, entity_a, entity_b)
+            );
+
+            CREATE TABLE IF NOT EXISTS palace_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp INTEGER NOT NULL,
+                datetime TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                params TEXT NOT NULL
             );",
         )?;
+        Ok(())
+    }
 
+    fn migrate_columns(&self) -> Result<()> {
+        Self::ensure_column(&self.conn, "triples", "source_file", "TEXT")?;
+        Self::ensure_column(&self.conn, "triples", "source_drawer_id", "TEXT")?;
+        Self::ensure_column(&self.conn, "drawers", "authored_at", "DATETIME")?;
+        Self::ensure_column(&self.conn, "drawers", "expires_at", "DATETIME")?;
+        Self::ensure_column(&self.conn, "drawers", "last_modified", "DATETIME")?;
+        let _ = self.conn.execute(
+            "UPDATE drawers SET authored_at = filed_at WHERE authored_at IS NULL",
+            [],
+        );
+        let _ = self.conn.execute(
+            "UPDATE drawers SET last_modified = filed_at WHERE last_modified IS NULL",
+            [],
+        );
         Ok(())
     }
 
@@ -155,7 +619,7 @@ impl Database {
         let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
         let exists = stmt
             .query_map([], |r| r.get::<_, String>(1))?
-            .filter_map(|r| r.ok())
+            .filter_map(Result::ok)
             .any(|name| name == column);
         if !exists {
             conn.execute(
@@ -164,6 +628,101 @@ impl Database {
             )?;
         }
         Ok(())
+    }
+
+    // ── palace_meta & audit_log ───────────────────────────────────────────────
+
+    /// Record embedder model + dimensions if absent, or verify they match what
+    /// this palace was previously embedded with.
+    #[allow(dead_code)] // Wired at startup in Phase 31
+    pub fn check_or_record_embedder(&self, model: &str, dims: usize) -> Result<()> {
+        let recorded_model: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM palace_meta WHERE key = 'embedder_model'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let recorded_dims: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM palace_meta WHERE key = 'embedder_dims'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let dims_str = dims.to_string();
+
+        match (recorded_model, recorded_dims) {
+            (None, None) => {
+                self.conn.execute(
+                    "INSERT INTO palace_meta (key, value) VALUES ('embedder_model', ?1)",
+                    params![model],
+                )?;
+                self.conn.execute(
+                    "INSERT INTO palace_meta (key, value) VALUES ('embedder_dims', ?1)",
+                    params![dims_str],
+                )?;
+                Ok(())
+            }
+            (Some(m), Some(d)) if m == model && d == dims_str => Ok(()),
+            (m, d) => {
+                let exp_m = m.unwrap_or_else(|| "unknown".to_string());
+                let exp_d = d.unwrap_or_else(|| "unknown".to_string());
+                Err(PalaceError::EmbedderMismatch {
+                    expected: format!("{exp_m} ({exp_d}d)"),
+                    actual: format!("{model} ({dims_str}d)"),
+                }
+                .into())
+            }
+        }
+    }
+
+    /// Append a redacted audit record to the palace-scoped `audit_log` table.
+    #[allow(dead_code)] // Wired into MCP write handlers in Phase 31
+    pub fn log_audit(&self, operation: &str, params_val: &Value) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let datetime = crate::wal::format_ts(ts);
+        let safe_params = crate::wal::redact_params(params_val);
+        let params_json = serde_json::to_string(&safe_params).unwrap_or_else(|_| "{}".to_string());
+        let ts_i64 = i64::try_from(ts).unwrap_or(i64::MAX);
+        if let Err(e) = self.conn.execute(
+            "INSERT INTO audit_log (timestamp, datetime, operation, params) VALUES (?1, ?2, ?3, ?4)",
+            params![ts_i64, datetime, operation, params_json],
+        ) {
+            log!("warn", "audit_log insert failed: {e}");
+        }
+    }
+
+    /// Read the most recent `limit` audit entries (newest first).
+    #[allow(dead_code)] // Wired into MCP wal_log handler in Phase 31
+    pub fn read_audit_log(&self, limit: usize) -> Vec<AuditEntry> {
+        let lim = i64::try_from(limit).unwrap_or(i64::MAX);
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT timestamp, datetime, operation, params
+             FROM audit_log ORDER BY id DESC LIMIT ?1",
+        ) else {
+            return vec![];
+        };
+        stmt.query_map(params![lim], |r| {
+            let ts_i64: i64 = r.get(0)?;
+            let datetime: String = r.get(1)?;
+            let operation: String = r.get(2)?;
+            let params_str: String = r.get(3)?;
+            let parsed = serde_json::from_str(&params_str).unwrap_or(Value::Null);
+            Ok(AuditEntry {
+                timestamp: u64::try_from(ts_i64).unwrap_or(0),
+                datetime,
+                operation,
+                params: parsed,
+            })
+        })
+        .map(|iter| iter.filter_map(Result::ok).collect())
+        .unwrap_or_default()
     }
 
     // ── drawer count ──────────────────────────────────────────────────────────
@@ -224,8 +783,8 @@ impl Database {
     // ── vec0 health probe ──────────────────────────────────────────────────────
 
     /// Probe vector index health. Compares drawer count against embedded count.
-    /// Syncs vec_embedded from vec_drawers_rowids first, then checks.
-    /// If divergence exceeds 5%, sets vector_disabled and logs a warning.
+    /// Syncs `vec_embedded` from `vec_drawers_rowids` first, then checks.
+    /// If divergence exceeds 5%, sets `vector_disabled` and logs a warning.
     fn probe_vec0_health(&mut self) {
         let drawer_count = self.get_drawer_count();
         if drawer_count == 0 {
@@ -252,16 +811,8 @@ impl Database {
             return;
         }
 
-        let gap = if drawer_count > embedded_count {
-            drawer_count - embedded_count
-        } else {
-            0
-        };
-        let pct = if drawer_count > 0 {
-            gap as f64 / drawer_count as f64 * 100.0
-        } else {
-            0.0
-        };
+        let gap = (drawer_count - embedded_count).max(0);
+        let pct = gap_pct(gap, drawer_count);
 
         if pct > 5.0 {
             self.vector_disabled = true;
@@ -275,7 +826,7 @@ impl Database {
     }
 
     /// Get the health status of the vector index.
-    pub fn vec0_health(&self) -> Value {
+    pub fn vec0_health(&self) -> Vec0Health {
         // Sync shadow table from actual vec0 index first
         let _ = self.conn.execute_batch(
             "INSERT OR IGNORE INTO vec_embedded(rowid)
@@ -287,52 +838,40 @@ impl Database {
             .conn
             .query_row("SELECT COUNT(*) FROM vec_embedded", [], |r| r.get(0))
             .unwrap_or(0);
-        let gap = if drawer_count > embedded_count {
-            drawer_count - embedded_count
-        } else {
-            0
-        };
-        let pct = if drawer_count > 0 {
-            gap as f64 / drawer_count as f64 * 100.0
-        } else {
-            0.0
-        };
-        json!({
-            "drawer_count": drawer_count,
-            "embedded_count": embedded_count,
-            "gap": gap,
-            "gap_pct": pct,
-            "vector_disabled": self.vector_disabled,
-        })
+        let gap = (drawer_count - embedded_count).max(0);
+        let pct = gap_pct(gap, drawer_count);
+        Vec0Health {
+            drawer_count,
+            embedded_count,
+            gap,
+            gap_pct: pct,
+            vector_disabled: self.vector_disabled,
+        }
     }
 
     // ── wing / room queries ───────────────────────────────────────────────────
 
-    pub fn get_wing_counts(&self) -> Result<Value> {
+    pub fn get_wing_counts(&self) -> Result<BTreeMap<String, i64>> {
         let mut stmt = self
             .conn
             .prepare("SELECT wing, COUNT(*) FROM drawers WHERE expires_at IS NULL OR expires_at > datetime('now') GROUP BY wing")?;
-        let mut obj = serde_json::Map::new();
+        let mut counts = BTreeMap::new();
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let wing: String = row.get(0)?;
-            let count: i64 = row.get(1)?;
-            obj.insert(wing, json!(count));
+            counts.insert(row.get(0)?, row.get(1)?);
         }
-        Ok(Value::Object(obj))
+        Ok(counts)
     }
 
-    pub fn get_room_counts(&self, wing_filter: Option<&str>) -> Result<Value> {
-        let mut obj = serde_json::Map::new();
+    pub fn get_room_counts(&self, wing_filter: Option<&str>) -> Result<BTreeMap<String, i64>> {
+        let mut counts = BTreeMap::new();
         if let Some(wing) = wing_filter {
             let mut stmt = self
                 .conn
                 .prepare("SELECT room, COUNT(*) FROM drawers WHERE wing = ?1 AND (expires_at IS NULL OR expires_at > datetime('now')) GROUP BY room")?;
             let mut rows = stmt.query(params![wing])?;
             while let Some(row) = rows.next()? {
-                let room: String = row.get(0)?;
-                let count: i64 = row.get(1)?;
-                obj.insert(room, json!(count));
+                counts.insert(row.get(0)?, row.get(1)?);
             }
         } else {
             let mut stmt = self
@@ -340,111 +879,68 @@ impl Database {
                 .prepare("SELECT room, COUNT(*) FROM drawers WHERE expires_at IS NULL OR expires_at > datetime('now') GROUP BY room")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                let room: String = row.get(0)?;
-                let count: i64 = row.get(1)?;
-                obj.insert(room, json!(count));
+                counts.insert(row.get(0)?, row.get(1)?);
             }
         }
-        Ok(Value::Object(obj))
+        Ok(counts)
     }
 
-    pub fn get_taxonomy(&self) -> Result<Value> {
+    pub fn get_taxonomy(&self) -> Result<Taxonomy> {
         let mut stmt = self
             .conn
             .prepare("SELECT wing, room, COUNT(*) FROM drawers WHERE expires_at IS NULL OR expires_at > datetime('now') GROUP BY wing, room")?;
-        let mut root = serde_json::Map::new();
+        let mut root = Taxonomy::new();
         let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let wing: String = row.get(0)?;
-            let room: String = row.get(1)?;
-            let count: i64 = row.get(2)?;
-            let wing_obj = root
-                .entry(wing)
-                .or_insert_with(|| Value::Object(serde_json::Map::new()));
-            if let Value::Object(m) = wing_obj {
-                m.insert(room, json!(count));
-            }
+        while let Some(rec) = rows.next()? {
+            let wing: String = rec.get(0)?;
+            let room_name: String = rec.get(1)?;
+            let count: i64 = rec.get(2)?;
+            root.entry(wing).or_default().insert(room_name, count);
         }
-        Ok(Value::Object(root))
+        Ok(root)
     }
 
     // ── embedding ─────────────────────────────────────────────────────────────
 
     /// Backfill embeddings for all drawers that don't have one yet.
-    /// Returns (total, embedded, failed) counts.
+    /// Returns `(total, embedded, failed)` counts.
     ///
     /// Note: vec0 virtual tables don't support reliable rowid point-lookups for
     /// existence checks. We use a regular shadow table `vec_embedded` to track
     /// which rowids have been indexed, and embed everything missing from it.
-    pub fn backfill_embeddings(
-        &self,
-        embedder: &crate::embed::Embedder,
-    ) -> Result<(usize, usize, usize)> {
-        // Ensure the shadow table exists
+    pub fn backfill_embeddings(&self, embedder: &Embedder) -> Result<BackfillCounts> {
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS vec_embedded (rowid INTEGER PRIMARY KEY);",
         )?;
-
-        // Sync vec_embedded from vec_drawers_rowids (the internal vec0 shadow table)
-        // so we don't re-embed rows that are already in vec_drawers.
-        // vec_drawers_rowids is an internal sqlite-vec table — if it doesn't exist
-        // (e.g. vec0 not loaded), this is a no-op.
         let _ = self.conn.execute_batch(
             "INSERT OR IGNORE INTO vec_embedded(rowid)
              SELECT rowid FROM vec_drawers_rowids;",
         );
 
-        // Find drawers not yet in the shadow table
         let mut stmt = self.conn.prepare(
             "SELECT d.rowid, d.content FROM drawers d
              WHERE d.rowid NOT IN (SELECT rowid FROM vec_embedded)
              ORDER BY d.rowid ASC",
         )?;
-
         let rows: Vec<(i64, String)> = stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .filter_map(|r| r.ok())
+            .filter_map(Result::ok)
             .collect();
 
         let total = rows.len();
-        let mut embedded = 0usize;
-        let mut failed = 0usize;
+        let (mut ok_count, mut failed) = (0usize, 0usize);
+        let mut log_state = BackfillLogState::default();
 
-        let mut first_embed_error_logged = false;
-        let mut first_vec_error_logged = false;
         for (i, (rowid, content)) in rows.iter().enumerate() {
-            if let Some(vec_bytes) = embedder.embed(content) {
-                match self.add_embedding(*rowid, &vec_bytes) {
-                    Ok(()) => {
-                        // Mark as done in shadow table
-                        let _ = self.conn.execute(
-                            "INSERT OR IGNORE INTO vec_embedded(rowid) VALUES (?1)",
-                            params![rowid],
-                        );
-                        embedded += 1;
-                    }
-                    Err(e) => {
-                        if !first_vec_error_logged {
-                            log!(
-                                "warn",
-                                "[backfill] add_embedding error (rowid={rowid}): {e}"
-                            );
-                            first_vec_error_logged = true;
-                        }
-                        failed += 1;
-                    }
-                }
+            if self.embed_backfill_row(*rowid, content, embedder, &mut log_state) {
+                ok_count += 1;
             } else {
-                if !first_embed_error_logged {
-                    log!("warn", "[backfill] embed() returned None (rowid={rowid})");
-                    first_embed_error_logged = true;
-                }
                 failed += 1;
             }
             if (i + 1) % 500 == 0 {
                 log!(
                     "info",
-                    "backfill: {}/{total} (embedded={embedded} failed={failed})",
+                    "backfill: {}/{total} (embedded={ok_count} failed={failed})",
                     i + 1
                 );
             }
@@ -452,12 +948,44 @@ impl Database {
 
         log!(
             "info",
-            "backfill done: total={total} embedded={embedded} failed={failed}"
+            "backfill done: total={total} embedded={ok_count} failed={failed}"
         );
-        Ok((total, embedded, failed))
+        Ok((total, ok_count, failed))
     }
 
-    /// Mark a drawer as embedded (called from add_drawer to keep shadow table in sync)
+    fn embed_backfill_row(
+        &self,
+        rowid: i64,
+        content: &str,
+        embedder: &Embedder,
+        log_state: &mut BackfillLogState,
+    ) -> bool {
+        let Some(vec_bytes) = embedder.embed(content) else {
+            if !log_state.embed_err_logged {
+                log!("warn", "[backfill] embed() returned None (rowid={rowid})");
+                log_state.embed_err_logged = true;
+            }
+            return false;
+        };
+        match self.add_embedding(rowid, &vec_bytes) {
+            Ok(()) => {
+                self.mark_embedded(rowid);
+                true
+            }
+            Err(e) => {
+                if !log_state.vec_err_logged {
+                    log!(
+                        "warn",
+                        "[backfill] add_embedding error (rowid={rowid}): {e}"
+                    );
+                    log_state.vec_err_logged = true;
+                }
+                false
+            }
+        }
+    }
+
+    /// Mark a drawer as embedded (called from `add_drawer` to keep shadow table in sync).
     fn mark_embedded(&self, rowid: i64) {
         let _ = self.conn.execute(
             "INSERT OR IGNORE INTO vec_embedded(rowid) VALUES (?1)",
@@ -479,8 +1007,30 @@ impl Database {
 
     // ── search ────────────────────────────────────────────────────────────────
 
-    #[allow(clippy::too_many_arguments)]
-    #[allow(dead_code)]
+    /// Unified typed search pipeline (FTS relevance, FTS recency, or Hybrid RRF).
+    #[allow(clippy::unnecessary_wraps)] // Public API returns Result for forward compatibility
+    pub fn search_typed(
+        &self,
+        q: &SearchQuery<'_>,
+        embedder: Option<&Embedder>,
+    ) -> Result<SearchResponse> {
+        let limit = q.limit.clamp(1, 1000);
+        let mut resp = match (self.vector_disabled, q.sort_by, embedder) {
+            (_, SortMode::Recency, _) => self.search_fts_unified(q, limit, true),
+            (false, SortMode::Relevance | SortMode::Hybrid, Some(emb)) => {
+                self.search_hybrid_unified(q, limit, emb)
+            }
+            _ => self.search_fts_unified(q, limit, false),
+        };
+        if Self::contradiction_annotation_enabled() {
+            annotate_contradictions(&mut resp.results);
+        }
+        Ok(resp)
+    }
+
+    // Test-only legacy shim; all production callers use `search_typed`.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn search(
         &self,
         query: &str,
@@ -502,15 +1052,15 @@ impl Database {
             filed_after,
             filed_before,
             None,
-            1.5,
+            0.0,
             embedder,
             sort_by,
             false,
         )
     }
 
-    /// Search with source_file filter and optional vector distance cutoff.
-    /// `max_distance == 0.0` disables the vector cutoff (Python compat).
+    /// Search with `source_file` filter and optional vector distance cutoff (test-only shim).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn search_filtered(
         &self,
@@ -527,61 +1077,21 @@ impl Database {
         sort_by: &str,
         include_expired: bool,
     ) -> Result<Value> {
-        let limit = limit.clamp(1, 1000);
-        let mut result = if self.vector_disabled {
-            self.fts_search(
-                query,
-                limit,
-                offset,
-                wing,
-                room,
-                filed_after,
-                filed_before,
-                source_file,
-                include_expired,
-            )?
-        } else if sort_by == "recency" {
-            self.search_recent(
-                query,
-                limit,
-                offset,
-                wing,
-                room,
-                filed_after,
-                filed_before,
-                source_file,
-                include_expired,
-            )?
-        } else if let Some(emb) = embedder {
-            self.search_hybrid(
-                query,
-                limit,
-                offset,
-                wing,
-                room,
-                filed_after,
-                filed_before,
-                source_file,
-                max_distance,
-                emb,
-                sort_by == "hybrid",
-                include_expired,
-            )?
-        } else {
-            self.fts_search(
-                query,
-                limit,
-                offset,
-                wing,
-                room,
-                filed_after,
-                filed_before,
-                source_file,
-                include_expired,
-            )?
+        let q = SearchQuery {
+            query,
+            limit,
+            offset,
+            wing,
+            room,
+            filed_after,
+            filed_before,
+            source_file,
+            max_distance: (max_distance > 0.0).then_some(max_distance),
+            sort_by: SortMode::parse(sort_by),
+            include_expired,
         };
-        self.maybe_annotate_contradictions(&mut result);
-        Ok(result)
+        let resp = self.search_typed(&q, embedder)?;
+        Ok(serde_json::to_value(resp)?)
     }
 
     // ── filter clause builder (shared by all search functions) ─────────────────
@@ -594,48 +1104,13 @@ impl Database {
         }
     }
 
-    fn annotate_expired(&self, results: &mut [Value]) {
-        for item in results.iter_mut() {
-            let Some(id) = item
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-            else {
-                continue;
-            };
-            let expired: bool = self
-                .conn
-                .query_row(
-                    "SELECT expires_at IS NOT NULL AND expires_at <= datetime('now') FROM drawers WHERE id = ?1",
-                    params![id],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            if expired {
-                item["expired"] = json!(true);
-            }
-        }
-    }
-
     fn contradiction_annotation_enabled() -> bool {
-        std::env::var("MEMPALACE_CONTRADICTION_ANNOTATION")
-            .map(|v| v != "0")
-            .unwrap_or(true)
-    }
-
-    fn maybe_annotate_contradictions(&self, value: &mut Value) {
-        if !Self::contradiction_annotation_enabled() {
-            return;
-        }
-        let Some(arr) = value.get_mut("results").and_then(|v| v.as_array_mut()) else {
-            return;
-        };
-        annotate_contradictions(arr);
+        std::env::var("MEMPALACE_CONTRADICTION_ANNOTATION").map_or(true, |v| v != "0")
     }
 
     /// Builds `AND d.wing = ?N AND d.room = ?M` clauses and collects param values.
-    /// Returns (sql_fragment, filter_params) where sql_fragment is empty when
-    /// both wing and room are None.
+    /// Returns `(sql_fragment, filter_params)` where `sql_fragment` is empty when
+    /// both `wing` and `room` are `None`.
     fn build_filter_clause(
         wing: Option<&str>,
         room: Option<&str>,
@@ -645,18 +1120,18 @@ impl Database {
         let mut params = Vec::new();
         let mut idx = idx_start;
         if let Some(w) = wing {
-            sql.push_str(&format!(" AND d.wing = ?{idx}"));
+            let _ = write!(sql, " AND d.wing = ?{idx}");
             params.push(SqlValue::Text(w.to_string()));
             idx += 1;
         }
         if let Some(r) = room {
-            sql.push_str(&format!(" AND d.room = ?{idx}"));
+            let _ = write!(sql, " AND d.room = ?{idx}");
             params.push(SqlValue::Text(r.to_string()));
         }
         (sql, params)
     }
 
-    /// Build date-range filter clauses. Returns (sql_fragment, params).
+    /// Build date-range filter clauses. Returns `(sql_fragment, params)`.
     fn build_date_clause(
         filed_after: Option<&str>,
         filed_before: Option<&str>,
@@ -666,60 +1141,55 @@ impl Database {
         let mut params = Vec::new();
         let mut idx = idx_start;
         if let Some(after) = filed_after {
-            sql.push_str(&format!(" AND d.filed_at >= ?{idx}"));
+            let _ = write!(sql, " AND d.filed_at >= ?{idx}");
             params.push(SqlValue::Text(after.to_string()));
             idx += 1;
         }
         if let Some(before) = filed_before {
-            sql.push_str(&format!(" AND d.filed_at <= ?{idx}"));
+            let _ = write!(sql, " AND d.filed_at <= ?{idx}");
             params.push(SqlValue::Text(before.to_string()));
         }
         (sql, params)
     }
 
-    fn build_source_clause(source_file: Option<&str>, idx_start: usize) -> (String, Vec<SqlValue>) {
-        if let Some(sf) = source_file {
-            (
-                format!(" AND d.source_file = ?{idx_start}"),
-                vec![SqlValue::Text(sf.to_string())],
-            )
-        } else {
-            (String::new(), Vec::new())
+    fn build_search_filters(q: &SearchQuery<'_>, idx_start: usize) -> SearchFilters {
+        let (mut sql, mut params) = Self::build_filter_clause(q.wing, q.room, idx_start);
+        let (date_sql, date_params) =
+            Self::build_date_clause(q.filed_after, q.filed_before, idx_start + params.len());
+        sql.push_str(&date_sql);
+        params.extend(date_params);
+        if let Some(sf) = q.source_file {
+            let idx = idx_start + params.len();
+            let _ = write!(sql, " AND d.source_file = ?{idx}");
+            params.push(SqlValue::Text(sf.to_string()));
         }
+        sql.push_str(Self::expires_clause(q.include_expired));
+        SearchFilters { sql, params }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn fts_search(
-        &self,
-        query: &str,
-        limit: usize,
-        offset: usize,
-        wing: Option<&str>,
-        room: Option<&str>,
-        filed_after: Option<&str>,
-        filed_before: Option<&str>,
-        source_file: Option<&str>,
-        include_expired: bool,
-    ) -> Result<Value> {
-        let safe_query = sanitize_fts_query(query);
-        let (filter_sql, filter_params) = Self::build_filter_clause(wing, room, 2);
-        let (date_sql, date_params) =
-            Self::build_date_clause(filed_after, filed_before, 2 + filter_params.len());
-        let (src_sql, src_params) =
-            Self::build_source_clause(source_file, 2 + filter_params.len() + date_params.len());
-        let exp_sql = Self::expires_clause(include_expired);
+    fn map_raw_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawHit> {
+        Ok(RawHit {
+            id: row.get(0)?,
+            wing: row.get(1)?,
+            room: row.get(2)?,
+            content: row.get(3)?,
+            filed_at: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            source_file: row.get(5)?,
+            score: row.get(6)?,
+            expired: row.get(7)?,
+        })
+    }
 
-        // Total count query (before limit/offset)
+    fn count_fts_matches(&self, safe_query: &str, filters: &SearchFilters) -> usize {
         let count_sql = format!(
             "SELECT COUNT(*) FROM drawers_fts
              JOIN drawers d ON drawers_fts.rowid = d.rowid
-             WHERE drawers_fts MATCH ?1{filter_sql}{date_sql}{src_sql}{exp_sql}"
+             WHERE drawers_fts MATCH ?1{}",
+            filters.sql
         );
-        let mut count_params = vec![SqlValue::Text(safe_query.clone())];
-        count_params.extend(filter_params.clone());
-        count_params.extend(date_params.clone());
-        count_params.extend(src_params.clone());
-        let total: i64 = self
+        let mut count_params = vec![SqlValue::Text(safe_query.to_string())];
+        count_params.extend(filters.params.iter().cloned());
+        let total_i64: i64 = self
             .conn
             .prepare(&count_sql)
             .ok()
@@ -730,436 +1200,170 @@ impl Database {
                 .ok()
             })
             .unwrap_or(0);
-
-        let sql = format!(
-            "SELECT d.id, d.wing, d.room, d.content, d.filed_at, d.source_file, rank
-             FROM drawers_fts
-             JOIN drawers d ON drawers_fts.rowid = d.rowid
-             WHERE drawers_fts MATCH ?1{filter_sql}{date_sql}{src_sql}{exp_sql}
-             ORDER BY rank, COALESCE(d.authored_at, d.filed_at) DESC, d.id ASC LIMIT {limit} OFFSET {offset}"
-        );
-
-        let mut stmt = match self.conn.prepare(&sql) {
-            Ok(s) => s,
-            Err(_) => return Ok(Value::Array(vec![])),
-        };
-
-        let mut all_params = vec![SqlValue::Text(safe_query)];
-        all_params.extend(filter_params);
-        all_params.extend(date_params);
-        all_params.extend(src_params);
-
-        let rows_result: rusqlite::Result<Vec<FtsResultRow>> = stmt
-            .query_map(rusqlite::params_from_iter(all_params.iter()), |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                    row.get(5)?,
-                    row.get(6)?,
-                ))
-            })
-            .and_then(|iter| iter.collect());
-
-        let mut results = Vec::new();
-        if let Ok(rows) = rows_result {
-            for (id, w, r, content, filed_at, sf, rank) in rows {
-                results.push(json!({
-                    "id": id,
-                    "wing": w,
-                    "room": r,
-                    "content": content,
-                    "filed_at": filed_at,
-                    "source_file": sf,
-                    "rank": rank,
-                }));
-            }
-        }
-
-        if include_expired {
-            self.annotate_expired(&mut results);
-        }
-
-        Ok(json!({
-            "results": results,
-            "total": total,
-            "limit": limit,
-            "offset": offset,
-        }))
+        usize::try_from(total_i64).unwrap_or(0)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn fts_search_raw(
+    fn search_fts_unified(
         &self,
-        query: &str,
-        fetch: usize,
-        wing: Option<&str>,
-        room: Option<&str>,
-        filed_after: Option<&str>,
-        filed_before: Option<&str>,
-        source_file: Option<&str>,
-        include_expired: bool,
-    ) -> Vec<FtsRawRow> {
-        let safe_query = sanitize_fts_query(query);
-        let (filter_sql, filter_params) = Self::build_filter_clause(wing, room, 2);
-        let (date_sql, date_params) =
-            Self::build_date_clause(filed_after, filed_before, 2 + filter_params.len());
-        let (src_sql, src_params) =
-            Self::build_source_clause(source_file, 2 + filter_params.len() + date_params.len());
-        let exp_sql = Self::expires_clause(include_expired);
+        q: &SearchQuery<'_>,
+        limit: usize,
+        recency: bool,
+    ) -> SearchResponse {
+        let safe_query = sanitize_fts_query(q.query);
+        let filters = Self::build_search_filters(q, 2);
+        let total = self.count_fts_matches(&safe_query, &filters);
+
+        let order = if recency {
+            "COALESCE(d.authored_at, d.filed_at) DESC"
+        } else {
+            "rank, COALESCE(d.authored_at, d.filed_at) DESC, d.id ASC"
+        };
+        let score_col = if recency { "0.0" } else { "rank" };
         let sql = format!(
-            "SELECT d.id, d.wing, d.room, d.content, d.filed_at, d.source_file
+            "SELECT d.id, d.wing, d.room, d.content, d.filed_at, d.source_file, {score_col},
+                    (d.expires_at IS NOT NULL AND d.expires_at <= datetime('now'))
              FROM drawers_fts
              JOIN drawers d ON drawers_fts.rowid = d.rowid
-             WHERE drawers_fts MATCH ?1{filter_sql}{date_sql}{src_sql}{exp_sql}
-             ORDER BY rank LIMIT {fetch}"
+             WHERE drawers_fts MATCH ?1{}
+             ORDER BY {order} LIMIT {limit} OFFSET {}",
+            filters.sql, q.offset
         );
 
-        let mut stmt = match self.conn.prepare(&sql) {
-            Ok(s) => s,
-            Err(_) => return vec![],
+        let Ok(mut stmt) = self.conn.prepare(&sql) else {
+            return SearchResponse {
+                results: vec![],
+                total: 0,
+                limit,
+                offset: q.offset,
+            };
         };
 
         let mut all_params = vec![SqlValue::Text(safe_query)];
-        all_params.extend(filter_params);
-        all_params.extend(date_params);
-        all_params.extend(src_params);
+        all_params.extend(filters.params);
 
-        stmt.query_map(rusqlite::params_from_iter(all_params.iter()), |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                row.get(5)?,
-            ))
-        })
-        .map(|iter| iter.filter_map(|r| r.ok()).collect())
+        let raw_hits: Vec<RawHit> = stmt
+            .query_map(
+                rusqlite::params_from_iter(all_params.iter()),
+                Self::map_raw_hit,
+            )
+            .map(|iter| iter.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+
+        let results = raw_hits
+            .into_iter()
+            .map(|h| SearchHit {
+                id: h.id,
+                wing: h.wing,
+                room: h.room,
+                content: h.content,
+                filed_at: h.filed_at,
+                source_file: h.source_file,
+                rank: h.score,
+                distance: None,
+                similarity: None,
+                expired: (q.include_expired && h.expired).then_some(true),
+                possibly_superseded_by: None,
+            })
+            .collect();
+
+        SearchResponse {
+            results,
+            total,
+            limit,
+            offset: q.offset,
+        }
+    }
+
+    fn fts_search_raw(&self, fetch: usize, q: &SearchQuery<'_>) -> Vec<RawHit> {
+        let safe_query = sanitize_fts_query(q.query);
+        let filters = Self::build_search_filters(q, 2);
+        let sql = format!(
+            "SELECT d.id, d.wing, d.room, d.content, d.filed_at, d.source_file, rank,
+                    (d.expires_at IS NOT NULL AND d.expires_at <= datetime('now'))
+             FROM drawers_fts
+             JOIN drawers d ON drawers_fts.rowid = d.rowid
+             WHERE drawers_fts MATCH ?1{}
+             ORDER BY rank LIMIT {fetch}",
+            filters.sql
+        );
+
+        let Ok(mut stmt) = self.conn.prepare(&sql) else {
+            return vec![];
+        };
+
+        let mut all_params = vec![SqlValue::Text(safe_query)];
+        all_params.extend(filters.params);
+
+        stmt.query_map(
+            rusqlite::params_from_iter(all_params.iter()),
+            Self::map_raw_hit,
+        )
+        .map(|iter| iter.filter_map(Result::ok).collect())
         .unwrap_or_default()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn vector_search_raw(
         &self,
         vec_bytes: &[u8],
         fetch: usize,
-        wing: Option<&str>,
-        room: Option<&str>,
-        filed_after: Option<&str>,
-        filed_before: Option<&str>,
-        source_file: Option<&str>,
-        include_expired: bool,
-    ) -> Vec<VecResultRow> {
-        let (filter_sql, filter_params) = Self::build_filter_clause(wing, room, 2);
-        let (date_sql, date_params) =
-            Self::build_date_clause(filed_after, filed_before, 2 + filter_params.len());
-        let (src_sql, src_params) =
-            Self::build_source_clause(source_file, 2 + filter_params.len() + date_params.len());
-        let exp_sql = Self::expires_clause(include_expired);
+        q: &SearchQuery<'_>,
+    ) -> Vec<RawHit> {
+        let filters = Self::build_search_filters(q, 2);
         let sql = format!(
-            "SELECT d.id, d.wing, d.room, d.content, d.filed_at, d.source_file, v.distance
+            "SELECT d.id, d.wing, d.room, d.content, d.filed_at, d.source_file, v.distance,
+                    (d.expires_at IS NOT NULL AND d.expires_at <= datetime('now'))
              FROM vec_drawers v
              JOIN drawers d ON v.rowid = d.rowid
-             WHERE v.embedding MATCH ?1 AND k = {fetch}{filter_sql}{date_sql}{src_sql}{exp_sql}
-             ORDER BY v.distance"
+             WHERE v.embedding MATCH ?1 AND k = {fetch}{}
+             ORDER BY v.distance",
+            filters.sql
         );
 
-        let mut stmt = match self.conn.prepare(&sql) {
-            Ok(s) => s,
-            Err(_) => return vec![],
+        let Ok(mut stmt) = self.conn.prepare(&sql) else {
+            return vec![];
         };
 
         let mut all_params = vec![SqlValue::Blob(vec_bytes.to_vec())];
-        all_params.extend(filter_params);
-        all_params.extend(date_params);
-        all_params.extend(src_params);
+        all_params.extend(filters.params);
 
-        stmt.query_map(rusqlite::params_from_iter(all_params.iter()), |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                row.get(5)?,
-                row.get(6)?,
-            ))
-        })
-        .map(|iter| iter.filter_map(|r| r.ok()).collect())
+        stmt.query_map(
+            rusqlite::params_from_iter(all_params.iter()),
+            Self::map_raw_hit,
+        )
+        .map(|iter| iter.filter_map(Result::ok).collect())
         .unwrap_or_default()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn search_hybrid(
+    fn search_hybrid_unified(
         &self,
-        query: &str,
+        q: &SearchQuery<'_>,
         limit: usize,
-        offset: usize,
-        wing: Option<&str>,
-        room: Option<&str>,
-        filed_after: Option<&str>,
-        filed_before: Option<&str>,
-        source_file: Option<&str>,
-        max_distance: f64,
         embedder: &Embedder,
-        use_recency: bool,
-        include_expired: bool,
-    ) -> Result<Value> {
-        use std::collections::HashMap;
-        const K: f64 = 60.0;
+    ) -> SearchResponse {
         let fetch = limit * 8;
+        let mut vec_hits = embedder
+            .embed(q.query)
+            .map(|vb| self.vector_search_raw(&vb, fetch, q))
+            .unwrap_or_default();
 
-        let mut vec_hits = if let Some(vec_bytes) = embedder.embed(query) {
-            self.vector_search_raw(
-                &vec_bytes,
-                fetch,
-                wing,
-                room,
-                filed_after,
-                filed_before,
-                source_file,
-                include_expired,
-            )
-        } else {
-            vec![]
-        };
+        retain_by_max_distance(&mut vec_hits, q.max_distance);
 
-        if max_distance > 0.0 {
-            vec_hits.retain(|h| h.6 <= max_distance);
-        }
-
-        let fts_hits = self.fts_search_raw(
-            query,
-            fetch,
-            wing,
-            room,
-            filed_after,
-            filed_before,
-            source_file,
-            include_expired,
-        );
-
+        let fts_hits = self.fts_search_raw(fetch, q);
         if vec_hits.is_empty() && fts_hits.is_empty() {
-            return Ok(json!({
-                "results": [],
-                "total": 0,
-                "limit": limit,
-                "offset": offset,
-            }));
+            return SearchResponse {
+                results: vec![],
+                total: 0,
+                limit,
+                offset: q.offset,
+            };
         }
 
-        // meta: wing, room, content, filed_at, source_file, distance
-        type HitMeta = (String, String, String, String, Option<String>, Option<f64>);
-        let mut rrf_scores: HashMap<String, f64> = HashMap::new();
-        let mut meta: HashMap<String, HitMeta> = HashMap::new();
-
-        for (i, (id, w, r, c, ft, sf, dist)) in vec_hits.iter().enumerate() {
-            *rrf_scores.entry(id.clone()).or_insert(0.0) += 1.0 / (K + i as f64 + 1.0);
-            meta.entry(id.clone()).or_insert_with(|| {
-                (
-                    w.clone(),
-                    r.clone(),
-                    c.clone(),
-                    ft.clone(),
-                    sf.clone(),
-                    Some(*dist),
-                )
-            });
+        let (mut scores, meta) = fuse_rrf_hits(vec_hits, fts_hits);
+        if q.sort_by == SortMode::Hybrid {
+            apply_recency_boost(&mut scores, &meta);
         }
-        for (i, (id, w, r, c, ft, sf)) in fts_hits.iter().enumerate() {
-            *rrf_scores.entry(id.clone()).or_insert(0.0) += 1.0 / (K + i as f64 + 1.0);
-            meta.entry(id.clone()).or_insert_with(|| {
-                (
-                    w.clone(),
-                    r.clone(),
-                    c.clone(),
-                    ft.clone(),
-                    sf.clone(),
-                    None,
-                )
-            });
-        }
-
-        if use_recency {
-            let now = Self::now_epoch_secs();
-            let half_life = Self::recency_half_life();
-            let weight = Self::recency_weight();
-
-            for (id, score) in rrf_scores.iter_mut() {
-                if let Some((_, _, _, filed_at, _, _)) = meta.get(id) {
-                    if let Some(age_secs) = parse_filed_at_age(filed_at, now) {
-                        let boost = 1.0 / (1.0 + age_secs / half_life);
-                        *score *= 1.0 + weight * boost;
-                    }
-                }
-            }
-        }
-
-        let kw_weight = Self::keyword_weight();
-        let phrase_weight = Self::phrase_weight();
-        let phrases = extract_quoted_phrases(query);
-
-        for (id, score) in rrf_scores.iter_mut() {
-            if let Some((_, _, content, _, _, _)) = meta.get(id) {
-                let overlap = keyword_overlap(query, content);
-                if overlap.is_finite() {
-                    *score *= 1.0 + kw_weight * overlap;
-                }
-                if !phrases.is_empty() {
-                    let lower = content.to_lowercase();
-                    if phrases.iter().any(|p| lower.contains(&p.to_lowercase())) {
-                        *score *= 1.0 + phrase_weight;
-                    }
-                }
-            }
-        }
-
-        let mut ranked: Vec<(String, f64)> = rrf_scores.into_iter().collect();
-        ranked.sort_by(
-            |a, b| match b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal) {
-                std::cmp::Ordering::Equal => {
-                    let fa = meta.get(&a.0).map(|m| m.3.as_str()).unwrap_or("");
-                    let fb = meta.get(&b.0).map(|m| m.3.as_str()).unwrap_or("");
-                    fb.cmp(fa).then_with(|| a.0.cmp(&b.0))
-                }
-                other => other,
-            },
-        );
-
-        let total = ranked.len();
-
-        let mut results: Vec<Value> = ranked
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .filter_map(|(id, score)| {
-                let (w, r, c, ft, sf, dist) = meta.get(&id)?;
-                let mut obj = json!({
-                    "id": id, "wing": w, "room": r, "content": c,
-                    "filed_at": ft, "source_file": sf, "rank": score,
-                });
-                if let Some(d) = dist {
-                    obj["distance"] = json!(d);
-                    obj["similarity"] = json!(1.0 - d / 2.0);
-                }
-                Some(obj)
-            })
-            .collect();
-
-        if include_expired {
-            self.annotate_expired(&mut results);
-        }
-
-        Ok(json!({
-            "results": results,
-            "total": total,
-            "limit": limit,
-            "offset": offset,
-        }))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn search_recent(
-        &self,
-        query: &str,
-        limit: usize,
-        offset: usize,
-        wing: Option<&str>,
-        room: Option<&str>,
-        filed_after: Option<&str>,
-        filed_before: Option<&str>,
-        source_file: Option<&str>,
-        include_expired: bool,
-    ) -> Result<Value> {
-        let safe_query = sanitize_fts_query(query);
-        let (filter_sql, filter_params) = Self::build_filter_clause(wing, room, 2);
-        let (date_sql, date_params) =
-            Self::build_date_clause(filed_after, filed_before, 2 + filter_params.len());
-        let (src_sql, src_params) =
-            Self::build_source_clause(source_file, 2 + filter_params.len() + date_params.len());
-        let exp_sql = Self::expires_clause(include_expired);
-
-        // Total count
-        let count_sql = format!(
-            "SELECT COUNT(*) FROM drawers_fts
-             JOIN drawers d ON drawers_fts.rowid = d.rowid
-             WHERE drawers_fts MATCH ?1{filter_sql}{date_sql}{src_sql}{exp_sql}"
-        );
-        let mut count_params = vec![SqlValue::Text(safe_query.clone())];
-        count_params.extend(filter_params.clone());
-        count_params.extend(date_params.clone());
-        count_params.extend(src_params.clone());
-        let total: i64 = self
-            .conn
-            .prepare(&count_sql)
-            .ok()
-            .and_then(|mut s| {
-                s.query_row(rusqlite::params_from_iter(count_params.iter()), |r| {
-                    r.get(0)
-                })
-                .ok()
-            })
-            .unwrap_or(0);
-
-        let sql = format!(
-            "SELECT d.id, d.wing, d.room, d.content, d.filed_at, d.source_file
-             FROM drawers_fts
-             JOIN drawers d ON drawers_fts.rowid = d.rowid
-             WHERE drawers_fts MATCH ?1{filter_sql}{date_sql}{src_sql}{exp_sql}
-             ORDER BY COALESCE(d.authored_at, d.filed_at) DESC LIMIT {limit} OFFSET {offset}"
-        );
-
-        let mut stmt = match self.conn.prepare(&sql) {
-            Ok(s) => s,
-            Err(_) => return Ok(Value::Array(vec![])),
-        };
-
-        let mut all_params = vec![SqlValue::Text(safe_query)];
-        all_params.extend(filter_params);
-        all_params.extend(date_params);
-        all_params.extend(src_params);
-
-        let rows_result: rusqlite::Result<Vec<FtsRawRow>> = stmt
-            .query_map(rusqlite::params_from_iter(all_params.iter()), |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                    row.get(5)?,
-                ))
-            })
-            .and_then(|iter| iter.collect());
-
-        let mut results = Vec::new();
-        if let Ok(rows) = rows_result {
-            for (id, w, r, content, filed_at, sf) in rows {
-                results.push(json!({
-                    "id": id,
-                    "wing": w,
-                    "room": r,
-                    "content": content,
-                    "filed_at": filed_at,
-                    "source_file": sf,
-                    "rank": 0.0,
-                }));
-            }
-        }
-
-        if include_expired {
-            self.annotate_expired(&mut results);
-        }
-
-        Ok(json!({
-            "results": results,
-            "total": total,
-            "limit": limit,
-            "offset": offset,
-        }))
+        apply_keyword_and_phrase_boost(q.query, &mut scores, &meta);
+        rank_and_paginate_hits(scores, &meta, q.offset, limit, q.include_expired)
     }
 
     /// Current unix timestamp in seconds (for recency decay).
@@ -1205,85 +1409,114 @@ impl Database {
         content: &str,
         threshold: f64,
         embedder: Option<&Embedder>,
-    ) -> Result<Value> {
-        // Try vector-based check first
+    ) -> Result<DuplicateCheckResult> {
         if let Some(emb) = embedder {
             if let Some(vec_bytes) = emb.embed(content) {
-                let sql = "SELECT d.id, d.wing, d.room, d.content, v.distance
-                           FROM vec_drawers v
-                           JOIN drawers d ON v.rowid = d.rowid
-                           WHERE v.embedding MATCH ?1 AND k = 5
-                             AND (d.expires_at IS NULL OR d.expires_at > datetime('now'))
-                           ORDER BY v.distance";
-                if let Ok(mut stmt) = self.conn.prepare(sql) {
-                    let mut matches = Vec::new();
-                    let mut is_dup = false;
-                    let rows: Vec<(String, String, String, String, f64)> = stmt
-                        .query_map(params![vec_bytes], |row| {
-                            Ok((
-                                row.get(0)?,
-                                row.get(1)?,
-                                row.get(2)?,
-                                row.get(3)?,
-                                row.get(4)?,
-                            ))
-                        })
-                        .map(|iter| iter.filter_map(|r| r.ok()).collect())
-                        .unwrap_or_default();
-
-                    for (id, w, r, c, distance) in rows {
-                        // cosine sim from L2 on unit vectors: 1 - d²/2
-                        let similarity = 1.0 - (distance * distance / 2.0);
-                        if similarity >= threshold {
-                            is_dup = true;
-                            let truncated: String = c.chars().take(200).collect();
-                            matches.push(json!({
-                                "id": id,
-                                "wing": w,
-                                "room": r,
-                                "content": truncated,
-                                "similarity": similarity,
-                            }));
-                        }
-                    }
-                    return Ok(json!({
-                        "is_duplicate": is_dup,
-                        "matches": matches,
-                    }));
+                if let Some(resp) = self.check_duplicate_vector(&vec_bytes, threshold) {
+                    return Ok(resp);
                 }
             }
         }
+        self.check_duplicate_exact(content)
+    }
 
-        // Fallback: exact content match
-        let row: Option<(String, String, String, String)> = self
+    fn check_duplicate_vector(
+        &self,
+        vec_bytes: &[u8],
+        threshold: f64,
+    ) -> Option<DuplicateCheckResult> {
+        struct VecDupRow {
+            id: String,
+            wing: String,
+            room: String,
+            content: String,
+            distance: f64,
+        }
+        let sql = "SELECT d.id, d.wing, d.room, d.content, v.distance
+                   FROM vec_drawers v
+                   JOIN drawers d ON v.rowid = d.rowid
+                   WHERE v.embedding MATCH ?1 AND k = 5
+                     AND (d.expires_at IS NULL OR d.expires_at > datetime('now'))
+                   ORDER BY v.distance";
+        let mut stmt = self.conn.prepare(sql).ok()?;
+        let rows: Vec<VecDupRow> = stmt
+            .query_map(params![vec_bytes], |row| {
+                Ok(VecDupRow {
+                    id: row.get(0)?,
+                    wing: row.get(1)?,
+                    room: row.get(2)?,
+                    content: row.get(3)?,
+                    distance: row.get(4)?,
+                })
+            })
+            .map(|iter| iter.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+
+        let mut matches = Vec::new();
+        let mut is_duplicate = false;
+        for r in rows {
+            let similarity = 1.0 - (r.distance * r.distance / 2.0);
+            if similarity >= threshold {
+                is_duplicate = true;
+                let truncated: String = r.content.chars().take(200).collect();
+                matches.push(DuplicateMatch {
+                    id: r.id,
+                    wing: r.wing,
+                    room: r.room,
+                    content: truncated,
+                    similarity,
+                });
+            }
+        }
+        Some(DuplicateCheckResult {
+            is_duplicate,
+            matches,
+        })
+    }
+
+    fn check_duplicate_exact(&self, content: &str) -> Result<DuplicateCheckResult> {
+        struct ExactDupRow {
+            id: String,
+            wing: String,
+            room: String,
+            content: String,
+        }
+        let row: Option<ExactDupRow> = self
             .conn
             .query_row(
                 "SELECT id, wing, room, content FROM drawers WHERE content = ?1 AND (expires_at IS NULL OR expires_at > datetime('now')) LIMIT 1",
                 params![content],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok(ExactDupRow {
+                        id: row.get(0)?,
+                        wing: row.get(1)?,
+                        room: row.get(2)?,
+                        content: row.get(3)?,
+                    })
+                },
             )
             .optional()?;
 
-        let (is_dup, matches) = if let Some((id, w, r, c)) = row {
-            let truncated: String = c.chars().take(200).collect();
+        let (is_duplicate, matches) = if let Some(r) = row {
+            let truncated: String = r.content.chars().take(200).collect();
             (
                 true,
-                vec![json!({
-                    "id": id,
-                    "wing": w,
-                    "room": r,
-                    "content": truncated,
-                    "similarity": 1.0,
-                })],
+                vec![DuplicateMatch {
+                    id: r.id,
+                    wing: r.wing,
+                    room: r.room,
+                    content: truncated,
+                    similarity: 1.0,
+                }],
             )
         } else {
             (false, vec![])
         };
 
-        Ok(json!({
-            "is_duplicate": is_dup,
-            "matches": matches,
-        }))
+        Ok(DuplicateCheckResult {
+            is_duplicate,
+            matches,
+        })
     }
 
     // ── upsert_drawer (for importers) ─────────────────────────────────────────
@@ -1324,8 +1557,8 @@ impl Database {
 
         let ft = filed_at.unwrap_or("datetime('now')");
         self.conn.execute(
-            "INSERT OR REPLACE INTO drawers (id, wing, room, content, source_file, added_by, filed_at, authored_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            "INSERT OR REPLACE INTO drawers (id, wing, room, content, source_file, added_by, filed_at, authored_at, last_modified)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, CURRENT_TIMESTAMP)",
             params![id, wing, room, content, source_file, added_by, ft],
         )?;
 
@@ -1343,6 +1576,8 @@ impl Database {
 
     // ── add_drawer ────────────────────────────────────────────────────────────
 
+    // Legacy public signature (6 args); kept until Phase 31 migrates callers.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_drawer(
         &self,
         wing: &str,
@@ -1372,15 +1607,15 @@ impl Database {
         ctx.consume(wing.as_bytes());
         ctx.consume(room.as_bytes());
         let hash = ctx.compute();
-        let hex = format!("{:x}", hash);
-        let drawer_id = format!("drawer_{}_{}_{}", wing, room, &hex[..16]);
+        let hex = format!("{hash:x}");
+        let drawer_id = format!("drawer_{wing}_{room}_{}", &hex[..16]);
 
         let expires = expires_at.map(normalize_expires_at);
 
         with_busy_retry(|| {
             self.conn.execute(
-            "INSERT OR IGNORE INTO drawers (id, wing, room, content, source_file, added_by, filed_at, authored_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now'), datetime('now'), ?7)",
+            "INSERT OR IGNORE INTO drawers (id, wing, room, content, source_file, added_by, filed_at, authored_at, expires_at, last_modified)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now'), datetime('now'), ?7, datetime('now'))",
             params![drawer_id, wing, room, content, source_file, added_by, expires],
         )
         })
@@ -1416,6 +1651,7 @@ impl Database {
 
     /// Update content (and optionally wing/room) of an existing drawer.
     /// Re-indexes FTS5 and re-embeds automatically.
+    #[allow(clippy::too_many_arguments)] // Legacy public signature (6 args); kept until Phase 31
     pub fn update_drawer(
         &self,
         drawer_id: &str,
@@ -1432,14 +1668,14 @@ impl Database {
                 params![drawer_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
-            .map_err(|_| anyhow!("DrawerNotFound: {drawer_id}"))?;
+            .map_err(|_| PalaceError::DrawerNotFound(drawer_id.to_string()))?;
 
         let wing = new_wing.unwrap_or(&cur_wing);
         let room = new_room.unwrap_or(&cur_room);
 
         // Update the drawers table
         self.conn.execute(
-            "UPDATE drawers SET content = ?1, wing = ?2, room = ?3 WHERE id = ?4",
+            "UPDATE drawers SET content = ?1, wing = ?2, room = ?3, last_modified = CURRENT_TIMESTAMP WHERE id = ?4",
             params![new_content, wing, room, drawer_id],
         )?;
 
@@ -1476,7 +1712,7 @@ impl Database {
 
     /// Bulk find-and-replace across all drawer content.
     /// Returns the number of drawers updated.
-    /// Re-indexes FTS5 via full rebuild and clears stale embeddings.
+    /// Re-indexes FTS5 and clears stale embeddings.
     pub fn bulk_replace(
         &self,
         find: &str,
@@ -1484,76 +1720,85 @@ impl Database {
         wing: Option<&str>,
         embedder: Option<&Embedder>,
     ) -> Result<usize> {
-        // Collect affected rows before updating
-        let sql = match wing {
-            Some(_) => {
-                "SELECT id, rowid, content, wing, room FROM drawers \
-                         WHERE content LIKE '%' || ?1 || '%' AND wing = ?2"
-            }
-            None => {
-                "SELECT id, rowid, content, wing, room FROM drawers \
-                     WHERE content LIKE '%' || ?1 || '%'"
-            }
-        };
-
-        let mut stmt = self.conn.prepare(sql)?;
-        let rows: Vec<(String, i64, String, String, String)> = match wing {
-            Some(w) => stmt
-                .query_map(params![find, w], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                })
-                .map(|iter| iter.filter_map(|r| r.ok()).collect())?,
-            None => stmt
-                .query_map(params![find], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                })
-                .map(|iter| iter.filter_map(|r| r.ok()).collect())?,
-        };
-
+        let rows = self.query_replace_rows(find, wing)?;
         if rows.is_empty() {
             return Ok(0);
         }
+        for row in &rows {
+            let new_content = row.content.replace(find, replace);
+            self.apply_drawer_replacement(row, &new_content, embedder)?;
+        }
+        Ok(rows.len())
+    }
 
-        let count = rows.len();
+    fn query_replace_rows(&self, find: &str, wing: Option<&str>) -> Result<Vec<ReplaceRow>> {
+        let sql = match wing {
+            Some(_) => {
+                "SELECT id, rowid, content, wing, room FROM drawers \
+                 WHERE content LIKE '%' || ?1 || '%' AND wing = ?2"
+            }
+            None => {
+                "SELECT id, rowid, content, wing, room FROM drawers \
+                 WHERE content LIKE '%' || ?1 || '%'"
+            }
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok(ReplaceRow {
+                id: r.get(0)?,
+                rowid: r.get(1)?,
+                content: r.get(2)?,
+                wing: r.get(3)?,
+                room: r.get(4)?,
+            })
+        };
+        match wing {
+            Some(w) => Ok(stmt
+                .query_map(params![find, w], map_row)?
+                .filter_map(Result::ok)
+                .collect()),
+            None => Ok(stmt
+                .query_map(params![find], map_row)?
+                .filter_map(Result::ok)
+                .collect()),
+        }
+    }
 
-        for (id, rowid, old_content, w, r) in &rows {
-            let new_content = old_content.replace(find, replace);
-
-            self.conn.execute(
-                "UPDATE drawers SET content = ?1 WHERE id = ?2",
-                params![new_content, id],
-            )?;
-
-            // FTS5: delete old, insert new
-            let _ = self.conn.execute(
-                "INSERT INTO drawers_fts(drawers_fts, rowid, content, wing, room)
-                 VALUES ('delete', ?1, ?2, ?3, ?4)",
-                params![rowid, old_content, w, r],
-            );
-            let _ = self.conn.execute(
-                "INSERT INTO drawers_fts(rowid, content, wing, room) VALUES (?1, ?2, ?3, ?4)",
-                params![rowid, new_content, w, r],
-            );
-
-            // Clear stale embeddings (will re-embed below)
-            let _ = self
-                .conn
-                .execute("DELETE FROM vec_drawers WHERE rowid = ?1", params![rowid]);
-            let _ = self
-                .conn
-                .execute("DELETE FROM vec_embedded WHERE rowid = ?1", params![rowid]);
-
-            // Re-embed immediately if embedder available
-            if let Some(emb) = embedder {
-                if let Some(vec_bytes) = emb.embed(&new_content) {
-                    if self.add_embedding(*rowid, &vec_bytes).is_ok() {
-                        self.mark_embedded(*rowid);
-                    }
+    fn apply_drawer_replacement(
+        &self,
+        row: &ReplaceRow,
+        new_content: &str,
+        embedder: Option<&Embedder>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE drawers SET content = ?1, last_modified = CURRENT_TIMESTAMP WHERE id = ?2",
+            params![new_content, row.id],
+        )?;
+        let _ = self.conn.execute(
+            "INSERT INTO drawers_fts(drawers_fts, rowid, content, wing, room)
+             VALUES ('delete', ?1, ?2, ?3, ?4)",
+            params![row.rowid, row.content, row.wing, row.room],
+        );
+        let _ = self.conn.execute(
+            "INSERT INTO drawers_fts(rowid, content, wing, room) VALUES (?1, ?2, ?3, ?4)",
+            params![row.rowid, new_content, row.wing, row.room],
+        );
+        let _ = self.conn.execute(
+            "DELETE FROM vec_drawers WHERE rowid = ?1",
+            params![row.rowid],
+        );
+        let _ = self.conn.execute(
+            "DELETE FROM vec_embedded WHERE rowid = ?1",
+            params![row.rowid],
+        );
+        if let Some(emb) = embedder {
+            if let Some(vec_bytes) = emb.embed(new_content) {
+                if self.add_embedding(row.rowid, &vec_bytes).is_ok() {
+                    self.mark_embedded(row.rowid);
                 }
             }
         }
-
-        Ok(count)
+        Ok(())
     }
 
     pub fn delete_drawer(&self, drawer_id: &str) -> Result<()> {
@@ -1567,7 +1812,7 @@ impl Database {
             )
             .optional()?;
 
-        let rowid = rowid.ok_or_else(|| anyhow!("DrawerNotFound"))?;
+        let rowid = rowid.ok_or_else(|| PalaceError::DrawerNotFound(drawer_id.to_string()))?;
 
         self.conn
             .execute("DELETE FROM drawers WHERE id = ?1", params![drawer_id])?;
@@ -1586,114 +1831,141 @@ impl Database {
     /// Batch-file drawers with semantic dedup. Partial: one bad item does not abort others.
     pub fn checkpoint(
         &self,
-        items: &[Value],
+        items: &[CheckpointItem],
         dedup_threshold: f64,
         added_by: &str,
         embedder: Option<&Embedder>,
-    ) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    ) -> CheckpointResult {
         let mut added = Vec::new();
         let mut duplicates = Vec::new();
         let mut errors = Vec::new();
         for (i, item) in items.iter().enumerate() {
-            let wing = item.get("wing").and_then(|v| v.as_str()).unwrap_or("");
-            let room = item.get("room").and_then(|v| v.as_str()).unwrap_or("");
-            let content = item.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let wing = item.wing.as_str();
+            let room = item.room.as_str();
+            let content = item.content.as_str();
             if wing.is_empty() || room.is_empty() || content.is_empty() {
-                errors.push(json!({
-                    "index": i,
-                    "error": "MissingRequiredArg: wing, room, and content are required",
-                }));
+                errors.push(CheckpointError {
+                    index: i,
+                    error: "MissingRequiredArg: wing, room, and content are required".to_string(),
+                });
                 continue;
             }
-            if let Err(e) = crate::validate::sanitize_name_required(wing, "wing") {
-                errors.push(json!({"index": i, "error": e.to_string()}));
-                continue;
-            }
-            if let Err(e) = crate::validate::sanitize_name_required(room, "room") {
-                errors.push(json!({"index": i, "error": e.to_string()}));
-                continue;
-            }
-            if let Err(e) = crate::validate::sanitize_content(content) {
-                errors.push(json!({"index": i, "error": e.to_string()}));
+            if let Err(e) = crate::validate::sanitize_name_required(wing, "wing")
+                .and_then(|_| crate::validate::sanitize_name_required(room, "room"))
+                .and_then(|_| crate::validate::sanitize_content(content))
+            {
+                errors.push(CheckpointError {
+                    index: i,
+                    error: e.to_string(),
+                });
                 continue;
             }
             match self.check_duplicate(content, dedup_threshold, embedder) {
-                Ok(dup) if dup.get("is_duplicate") == Some(&json!(true)) => {
-                    duplicates.push(json!({
-                        "index": i,
-                        "wing": wing,
-                        "room": room,
-                        "match": dup.get("match"),
-                    }));
+                Ok(dup) if dup.is_duplicate => {
+                    duplicates.push(CheckpointDuplicate {
+                        index: i,
+                        wing: wing.to_string(),
+                        room: room.to_string(),
+                        matched: dup.matches.into_iter().next(),
+                    });
                 }
                 Ok(_) => match self.add_drawer(wing, room, content, None, added_by, embedder) {
-                    Ok(id) => added.push(json!({"index": i, "id": id, "wing": wing, "room": room})),
-                    Err(e) => errors.push(json!({"index": i, "error": e.to_string()})),
+                    Ok(id) => added.push(CheckpointAdded {
+                        index: i,
+                        id,
+                        wing: wing.to_string(),
+                        room: room.to_string(),
+                    }),
+                    Err(e) => errors.push(CheckpointError {
+                        index: i,
+                        error: e.to_string(),
+                    }),
                 },
-                Err(e) => errors.push(json!({"index": i, "error": e.to_string()})),
+                Err(e) => errors.push(CheckpointError {
+                    index: i,
+                    error: e.to_string(),
+                }),
             }
         }
-        (added, duplicates, errors)
+        CheckpointResult {
+            added,
+            duplicates,
+            errors,
+        }
     }
 
-    pub fn delete_by_source(&self, source_file: &str, dry_run: bool) -> Result<Value> {
+    pub fn delete_by_source(
+        &self,
+        source_file: &str,
+        dry_run: bool,
+    ) -> Result<DeleteBySourceResult> {
         let mut stmt = self
             .conn
             .prepare("SELECT id FROM drawers WHERE source_file = ?1")?;
         let ids: Vec<String> = stmt
             .query_map(params![source_file], |r| r.get(0))?
-            .filter_map(|r| r.ok())
+            .filter_map(Result::ok)
             .collect();
         let match_count = ids.len();
-        let sample: Vec<String> = ids.iter().take(5).cloned().collect();
         if dry_run {
-            return Ok(json!({
-                "success": true,
-                "dry_run": true,
-                "match_count": match_count,
-                "sample": sample,
-                "hint": "Pass dry_run=false to delete these drawers.",
-            }));
+            let sample: Vec<String> = ids.iter().take(5).cloned().collect();
+            return Ok(DeleteBySourceResult {
+                success: true,
+                dry_run: true,
+                match_count: Some(match_count),
+                sample: Some(sample),
+                hint: Some("Pass dry_run=false to delete these drawers."),
+                deleted: None,
+                ids: None,
+            });
         }
         for id in &ids {
             self.delete_drawer(id)?;
         }
-        Ok(json!({
-            "success": true,
-            "dry_run": false,
-            "deleted": match_count,
-            "ids": ids,
-        }))
+        Ok(DeleteBySourceResult {
+            success: true,
+            dry_run: false,
+            match_count: None,
+            sample: None,
+            hint: None,
+            deleted: Some(match_count),
+            ids: Some(ids),
+        })
     }
 
-    pub fn purge_expired(&self, dry_run: bool) -> Result<Value> {
+    pub fn purge_expired(&self, dry_run: bool) -> Result<PurgeExpiredResult> {
         let mut stmt = self.conn.prepare(
             "SELECT id FROM drawers WHERE expires_at IS NOT NULL AND expires_at <= datetime('now')",
         )?;
         let ids: Vec<String> = stmt
             .query_map([], |r| r.get(0))?
-            .filter_map(|r| r.ok())
+            .filter_map(Result::ok)
             .collect();
         let match_count = ids.len();
-        let sample: Vec<String> = ids.iter().take(5).cloned().collect();
         if dry_run {
-            return Ok(json!({
-                "success": true,
-                "dry_run": true,
-                "match_count": match_count,
-                "sample": sample,
-                "hint": "Pass dry_run=false to permanently delete expired drawers.",
-            }));
+            let sample: Vec<String> = ids.iter().take(5).cloned().collect();
+            return Ok(PurgeExpiredResult {
+                success: true,
+                dry_run: true,
+                match_count: Some(match_count),
+                sample: Some(sample),
+                hint: Some("Pass dry_run=false to permanently delete expired drawers."),
+                purged: None,
+                ids: None,
+            });
         }
         for id in &ids {
             self.delete_drawer(id)?;
         }
-        Ok(json!({
-            "success": true,
-            "dry_run": false,
-            "purged": match_count,
-            "ids": ids,
-        }))
+        Ok(PurgeExpiredResult {
+            success: true,
+            dry_run: false,
+            match_count: None,
+            sample: None,
+            hint: None,
+            purged: Some(match_count),
+            ids: Some(ids),
+        })
     }
 
     pub fn sync_sources(
@@ -1701,7 +1973,7 @@ impl Database {
         apply: bool,
         wing: Option<&str>,
         _project_dir: Option<&str>,
-    ) -> Result<Value> {
+    ) -> Result<SyncSourcesResult> {
         let sql = match wing {
             Some(_) => {
                 "SELECT id, source_file FROM drawers WHERE source_file IS NOT NULL AND wing = ?1"
@@ -1712,56 +1984,60 @@ impl Database {
         let rows: Vec<(String, String)> = match wing {
             Some(w) => stmt
                 .query_map(params![w], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .filter_map(|r| r.ok())
+                .filter_map(Result::ok)
                 .collect(),
             None => stmt
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .filter_map(|r| r.ok())
+                .filter_map(Result::ok)
                 .collect(),
         };
-        let mut kept = Vec::new();
+        let mut kept = 0usize;
         let mut missing = Vec::new();
-        for (id, path) in rows {
-            if Path::new(&path).exists() {
-                kept.push(json!({"id": id, "source_file": path}));
+        let mut unresolved = Vec::new();
+        for (id, source_file) in rows {
+            let p = Path::new(&source_file);
+            if p.exists() {
+                kept += 1;
+            } else if parent_dir_corroborated(p) {
+                missing.push(SyncSourceItem { id, source_file });
             } else {
-                missing.push(json!({"id": id, "source_file": path}));
+                unresolved.push(SyncSourceItem { id, source_file });
             }
         }
         let mut deleted = 0usize;
         if apply {
             for item in &missing {
-                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                    self.delete_drawer(id)?;
-                    deleted += 1;
-                }
+                self.delete_drawer(&item.id)?;
+                deleted += 1;
             }
         }
-        Ok(json!({
-            "success": true,
-            "apply": apply,
-            "kept": kept.len(),
-            "missing": missing.len(),
-            "gitignored": 0,
-            "deleted": deleted,
-            "missing_sample": missing.iter().take(5).cloned().collect::<Vec<_>>(),
-        }))
+        let missing_count = missing.len();
+        let missing_sample = missing.into_iter().take(5).collect();
+        Ok(SyncSourcesResult {
+            success: true,
+            apply,
+            kept,
+            missing: missing_count,
+            unresolved,
+            gitignored: 0,
+            deleted,
+            missing_sample,
+        })
     }
 
     // ── diary entries ─────────────────────────────────────────────────────────
 
-    pub fn get_diary_entries(&self, wing: &str, limit: usize) -> Result<Value> {
+    pub fn get_diary_entries(&self, wing: &str, limit: usize) -> Result<DiaryEntriesResult> {
         let mut stmt = self.conn.prepare(
             "SELECT content, filed_at FROM drawers
              WHERE wing = ?1 AND room = 'diary'
              ORDER BY filed_at DESC LIMIT ?2",
         )?;
 
+        let lim_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows: Vec<(String, String)> = stmt
-            .query_map(params![wing, limit as i64], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .map(|iter| iter.filter_map(|r| r.ok()).collect())
+            .query_map(params![wing, lim_i64], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map(|iter| iter.filter_map(Result::ok).collect())
             .unwrap_or_default();
 
         let mut entries = Vec::new();
@@ -1784,15 +2060,15 @@ impl Database {
                 ("general".to_string(), content.clone())
             };
 
-            entries.push(json!({
-                "date": date,
-                "timestamp": ts,
-                "topic": topic,
-                "content": body,
-            }));
+            entries.push(DiaryEntry {
+                date: date.to_string(),
+                timestamp: ts.clone(),
+                topic,
+                content: body,
+            });
         }
 
-        // Total count
+        let entries_len = i64::try_from(entries.len()).unwrap_or(i64::MAX);
         let total: i64 = self
             .conn
             .query_row(
@@ -1800,338 +2076,175 @@ impl Database {
                 params![wing],
                 |r| r.get(0),
             )
-            .unwrap_or(entries.len() as i64);
+            .unwrap_or(entries_len);
 
-        Ok(json!({
-            "entries": entries,
-            "total": total,
-            "showing": entries.len() as i64,
-        }))
+        Ok(DiaryEntriesResult {
+            entries,
+            total,
+            showing: entries_len,
+        })
     }
 
     // ── graph tools ────────────────────────────────────────────────────────────
 
-    pub fn traverse(&self, start_room: &str, max_hops: usize) -> Result<Value> {
-        use std::collections::{HashMap, HashSet};
-
-        #[derive(Default)]
-        struct RoomData {
-            wings: Vec<String>,
-            count: i64,
-        }
+    fn load_room_wing_counts(&self, exclude_general: bool) -> Result<HashMap<String, RoomData>> {
+        let sql = if exclude_general {
+            "SELECT room, wing, COUNT(*) as cnt FROM drawers WHERE room != 'general' GROUP BY room, wing"
+        } else {
+            "SELECT room, wing, COUNT(*) as cnt FROM drawers GROUP BY room, wing"
+        };
         let mut room_map: HashMap<String, RoomData> = HashMap::new();
-
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT room, wing, COUNT(*) as cnt FROM drawers GROUP BY room, wing")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let room: String = row.get(0)?;
-                let wing: String = row.get(1)?;
-                let cnt: i64 = row.get(2)?;
-                let entry = room_map.entry(room).or_default();
-                entry.wings.push(wing);
-                entry.count += cnt;
-            }
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let room: String = row.get(0)?;
+            let wing: String = row.get(1)?;
+            let cnt: i64 = row.get(2)?;
+            let entry = room_map.entry(room).or_default();
+            entry.wings.push(wing);
+            entry.count += cnt;
         }
+        Ok(room_map)
+    }
 
+    pub fn traverse(&self, start_room: &str, max_hops: usize) -> Result<TraverseResult> {
+        let room_map = self.load_room_wing_counts(false)?;
         if !room_map.contains_key(start_room) {
             let query_lower = start_room.to_lowercase();
-            let suggestions: Vec<&str> = room_map
+            let suggestions: Vec<String> = room_map
                 .keys()
                 .filter(|k| k.to_lowercase().contains(&query_lower))
                 .take(5)
-                .map(|s| s.as_str())
+                .cloned()
                 .collect();
-            return Ok(json!({
-                "error": format!("Room '{start_room}' not found"),
-                "suggestions": suggestions,
-            }));
-        }
-
-        struct ResultEntry {
-            room: String,
-            wings: Vec<String>,
-            count: i64,
-            hop: usize,
-        }
-
-        let mut results: Vec<ResultEntry> = Vec::new();
-        let start_data = &room_map[start_room];
-        results.push(ResultEntry {
-            room: start_room.to_string(),
-            wings: start_data.wings.clone(),
-            count: start_data.count,
-            hop: 0,
-        });
-
-        let mut visited: HashSet<String> = HashSet::new();
-        visited.insert(start_room.to_string());
-
-        let mut frontier: Vec<(String, usize)> = vec![(start_room.to_string(), 0)];
-        let mut fi = 0;
-
-        while fi < frontier.len() {
-            let (current_room, depth) = frontier[fi].clone();
-            fi += 1;
-            if depth >= max_hops {
-                continue;
-            }
-
-            let current_wings: HashSet<&str> = room_map[current_room.as_str()]
-                .wings
-                .iter()
-                .map(|s| s.as_str())
-                .collect();
-
-            for (candidate, data) in &room_map {
-                if visited.contains(candidate) {
-                    continue;
-                }
-                let shared = data
-                    .wings
-                    .iter()
-                    .any(|w| current_wings.contains(w.as_str()));
-                if !shared {
-                    continue;
-                }
-                visited.insert(candidate.clone());
-                results.push(ResultEntry {
-                    room: candidate.clone(),
-                    wings: data.wings.clone(),
-                    count: data.count,
-                    hop: depth + 1,
-                });
-                if depth + 1 < max_hops {
-                    frontier.push((candidate.clone(), depth + 1));
-                }
-            }
-        }
-
-        results.sort_by(|a, b| a.hop.cmp(&b.hop).then_with(|| b.count.cmp(&a.count)));
-
-        let cap = results.len().min(50);
-        let connections: Vec<Value> = results[..cap]
-            .iter()
-            .map(|re| {
-                json!({
-                    "room": re.room,
-                    "wings": re.wings,
-                    "count": re.count,
-                    "hop": re.hop,
-                })
-            })
-            .collect();
-
-        Ok(json!({
-            "start_room": start_room,
-            "connections": connections,
-            "rooms_visited": results.len() as i64,
-        }))
-    }
-
-    pub fn find_tunnels(&self, wing_a: Option<&str>, wing_b: Option<&str>) -> Result<Value> {
-        use std::collections::{HashMap, HashSet};
-
-        struct RoomInfo {
-            wings: HashSet<String>,
-            count: i64,
-            recent: String,
-        }
-        let mut room_map: HashMap<String, RoomInfo> = HashMap::new();
-
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT room, wing, COUNT(*) as cnt, MAX(filed_at) as recent
-                 FROM drawers GROUP BY room, wing",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let room: String = row.get(0)?;
-                let wing: String = row.get(1)?;
-                let cnt: i64 = row.get(2)?;
-                let recent: Option<String> = row.get(3)?;
-                let recent = recent.unwrap_or_default();
-                let entry = room_map.entry(room).or_insert_with(|| RoomInfo {
-                    wings: HashSet::new(),
-                    count: 0,
-                    recent: String::new(),
-                });
-                entry.wings.insert(wing);
-                entry.count += cnt;
-                if recent > entry.recent {
-                    entry.recent = recent;
-                }
-            }
-        }
-
-        struct TunnelEntry {
-            room: String,
-            wings: Vec<String>,
-            count: i64,
-            recent: String,
-        }
-        let mut tunnels: Vec<TunnelEntry> = Vec::new();
-
-        for (room, ri) in &room_map {
-            if ri.wings.len() < 2 {
-                continue;
-            }
-            if let Some(wa) = wing_a {
-                if !ri.wings.contains(wa) {
-                    continue;
-                }
-            }
-            if let Some(wb) = wing_b {
-                if !ri.wings.contains(wb) {
-                    continue;
-                }
-            }
-            let mut wings_sorted: Vec<String> = ri.wings.iter().cloned().collect();
-            wings_sorted.sort();
-            tunnels.push(TunnelEntry {
-                room: room.clone(),
-                wings: wings_sorted,
-                count: ri.count,
-                recent: ri.recent.clone(),
+            return Ok(TraverseResult::NotFound {
+                error: format!("Room '{start_room}' not found"),
+                suggestions,
             });
         }
 
-        tunnels.sort_by_key(|t| std::cmp::Reverse(t.count));
-        let cap = tunnels.len().min(50);
+        let mut results = bfs_rooms(&room_map, start_room, max_hops);
+        let rooms_visited = i64::try_from(results.len()).unwrap_or(i64::MAX);
+        results.truncate(50);
 
-        let items: Vec<Value> = tunnels[..cap]
-            .iter()
-            .map(|t| {
-                json!({
-                    "room": t.room,
-                    "wings": t.wings,
-                    "count": t.count,
-                    "recent": t.recent,
-                })
-            })
-            .collect();
-
-        let mut result = json!({"tunnels": items});
-        if let Some(wa) = wing_a {
-            result["wing_a"] = json!(wa);
-        }
-        if let Some(wb) = wing_b {
-            result["wing_b"] = json!(wb);
-        }
-        Ok(result)
+        Ok(TraverseResult::Found {
+            start_room: start_room.to_string(),
+            connections: results,
+            rooms_visited,
+        })
     }
 
-    pub fn graph_stats(&self) -> Result<Value> {
-        use std::collections::{HashMap, HashSet};
-
-        struct RoomWings {
-            wings: HashSet<String>,
-            count: i64,
-        }
-        let mut room_map: HashMap<String, RoomWings> = HashMap::new();
-
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT room, wing, COUNT(*) as cnt FROM drawers WHERE room != 'general' GROUP BY room, wing",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let room: String = row.get(0)?;
-                let wing: String = row.get(1)?;
-                let cnt: i64 = row.get(2)?;
-                let entry = room_map.entry(room).or_insert_with(|| RoomWings {
-                    wings: HashSet::new(),
-                    count: 0,
-                });
-                entry.wings.insert(wing);
-                entry.count += cnt;
+    fn load_room_recency_map(&self) -> Result<HashMap<String, TunnelRoomInfo>> {
+        let mut room_map: HashMap<String, TunnelRoomInfo> = HashMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT room, wing, COUNT(*) as cnt, MAX(filed_at) as recent
+             FROM drawers GROUP BY room, wing",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let room: String = row.get(0)?;
+            let wing: String = row.get(1)?;
+            let cnt: i64 = row.get(2)?;
+            let recent: String = row.get::<_, Option<String>>(3)?.unwrap_or_default();
+            let entry = room_map.entry(room).or_default();
+            entry.wings.insert(wing);
+            entry.count += cnt;
+            if recent > entry.recent {
+                entry.recent = recent;
             }
         }
+        Ok(room_map)
+    }
 
-        let total_rooms = room_map.len() as i64;
-
-        let mut all_wings: HashSet<String> = HashSet::new();
-        for rw in room_map.values() {
-            for w in &rw.wings {
-                all_wings.insert(w.clone());
-            }
-        }
-        let total_wings = all_wings.len() as i64;
-
-        let total_drawers = self.get_drawer_count();
-
-        let mut tunnel_rooms: i64 = 0;
-        let mut total_edges: i64 = 0;
-        for rw in room_map.values() {
-            let n = rw.wings.len() as i64;
-            if n >= 2 {
-                tunnel_rooms += 1;
-                total_edges += n * (n - 1) / 2;
-            }
-        }
-
-        let mut rooms_per_wing: HashMap<String, i64> = HashMap::new();
-        for rw in room_map.values() {
-            for w in &rw.wings {
-                *rooms_per_wing.entry(w.clone()).or_default() += 1;
-            }
-        }
-        let rooms_per_wing_val: serde_json::Map<String, Value> = rooms_per_wing
+    pub fn find_tunnels(
+        &self,
+        wing_a: Option<&str>,
+        wing_b: Option<&str>,
+    ) -> Result<FindTunnelsResult> {
+        let room_map = self.load_room_recency_map()?;
+        let mut tunnels: Vec<TunnelMatch> = room_map
             .into_iter()
-            .map(|(k, v)| (k, json!(v)))
-            .collect();
-
-        struct TopTunnel {
-            room: String,
-            wings: Vec<String>,
-            count: i64,
-        }
-        let mut top: Vec<TopTunnel> = room_map
-            .iter()
-            .filter(|(_, rw)| rw.wings.len() >= 2)
-            .map(|(room, rw)| {
-                let mut ws: Vec<String> = rw.wings.iter().cloned().collect();
-                ws.sort();
-                TopTunnel {
-                    room: room.clone(),
-                    wings: ws,
-                    count: rw.count,
+            .filter(|(_, ri)| {
+                ri.wings.len() >= 2
+                    && wing_a.is_none_or(|wa| ri.wings.contains(wa))
+                    && wing_b.is_none_or(|wb| ri.wings.contains(wb))
+            })
+            .map(|(room, ri)| {
+                let mut wings_sorted: Vec<String> = ri.wings.into_iter().collect();
+                wings_sorted.sort();
+                TunnelMatch {
+                    room,
+                    wings: wings_sorted,
+                    count: ri.count,
+                    recent: ri.recent,
                 }
             })
             .collect();
-        top.sort_by_key(|t| std::cmp::Reverse(t.wings.len()));
-        let top_cap = top.len().min(10);
-        let top_arr: Vec<Value> = top[..top_cap]
-            .iter()
-            .map(|tt| {
-                json!({
-                    "room": tt.room,
-                    "wings": tt.wings,
-                    "count": tt.count,
-                })
-            })
-            .collect();
 
-        Ok(json!({
-            "total_rooms": total_rooms,
-            "total_wings": total_wings,
-            "total_drawers": total_drawers,
-            "tunnel_rooms": tunnel_rooms,
-            "total_edges": total_edges,
-            "rooms_per_wing": rooms_per_wing_val,
-            "top_tunnels": top_arr,
-        }))
+        tunnels.sort_by_key(|t| std::cmp::Reverse(t.count));
+        tunnels.truncate(50);
+
+        Ok(FindTunnelsResult {
+            tunnels,
+            wing_a: wing_a.map(str::to_string),
+            wing_b: wing_b.map(str::to_string),
+        })
     }
 
-    /// List recently filed drawers, ordered by filed_at descending.
+    pub fn graph_stats(&self) -> Result<GraphStats> {
+        use std::collections::HashSet;
+
+        let room_map = self.load_room_wing_counts(true)?;
+        let total_rooms = i64::try_from(room_map.len()).unwrap_or(i64::MAX);
+        let total_drawers = self.get_drawer_count();
+
+        let mut all_wings: HashSet<String> = HashSet::new();
+        let mut rooms_per_wing: BTreeMap<String, i64> = BTreeMap::new();
+        let mut tunnel_rooms: i64 = 0;
+        let mut total_edges: i64 = 0;
+        let mut top_tunnels: Vec<TopTunnel> = Vec::new();
+
+        for (room, rd) in &room_map {
+            let unique_wings: HashSet<&String> = rd.wings.iter().collect();
+            for &w in &unique_wings {
+                all_wings.insert(w.clone());
+                *rooms_per_wing.entry(w.clone()).or_default() += 1;
+            }
+            let n = i64::try_from(unique_wings.len()).unwrap_or(i64::MAX);
+            if n >= 2 {
+                tunnel_rooms += 1;
+                total_edges += n * (n - 1) / 2;
+                let mut ws: Vec<String> = unique_wings.into_iter().cloned().collect();
+                ws.sort();
+                top_tunnels.push(TopTunnel {
+                    room: room.clone(),
+                    wings: ws,
+                    count: rd.count,
+                });
+            }
+        }
+
+        top_tunnels.sort_by_key(|t| std::cmp::Reverse(t.wings.len()));
+        top_tunnels.truncate(10);
+
+        Ok(GraphStats {
+            total_rooms,
+            total_wings: i64::try_from(all_wings.len()).unwrap_or(i64::MAX),
+            total_drawers,
+            tunnel_rooms,
+            total_edges,
+            rooms_per_wing,
+            top_tunnels,
+        })
+    }
+
+    /// List recently filed drawers, ordered by `filed_at` descending.
     pub fn list_recent(
         &self,
         limit: usize,
         wing: Option<&str>,
         since: Option<&str>,
-    ) -> Result<Value> {
+    ) -> Result<Vec<RecentDrawer>> {
         let (filter_sql, filter_params) = Self::build_filter_clause(wing, None, 1);
         let since_clause = if since.is_some() {
             let idx = filter_params.len() + 1;
@@ -2155,33 +2268,36 @@ impl Database {
             all_params.push(SqlValue::Text(s.to_string()));
         }
 
-        let rows: Vec<(String, String, String, String, String)> = stmt
+        let results: Vec<RecentDrawer> = stmt
             .query_map(rusqlite::params_from_iter(all_params.iter()), |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                ))
+                Ok(RecentDrawer {
+                    id: row.get(0)?,
+                    wing: row.get(1)?,
+                    room: row.get(2)?,
+                    content: row.get(3)?,
+                    filed_at: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                })
             })
-            .map(|iter| iter.filter_map(|r| r.ok()).collect())
+            .map(|iter| iter.filter_map(Result::ok).collect())
             .unwrap_or_default();
 
-        let results: Vec<Value> = rows
-            .into_iter()
-            .map(|(id, w, r, c, ft)| {
-                json!({"id": id, "wing": w, "room": r, "content": c, "filed_at": ft})
-            })
-            .collect();
-
-        Ok(Value::Array(results))
+        Ok(results)
     }
 
     // ── export / backup / restore ──────────────────────────────────────────────
 
     /// Export drawers as JSON Lines string. Filter by wing and/or room.
     pub fn export_drawers(&self, wing: Option<&str>, room: Option<&str>) -> Result<String> {
+        #[derive(Serialize)]
+        struct ExportedDrawerRow {
+            id: String,
+            wing: String,
+            room: String,
+            content: String,
+            source_file: Option<String>,
+            filed_at: Option<String>,
+        }
+
         let (sql, params): (&str, Vec<SqlValue>) = match (wing, room) {
             (Some(w), Some(r)) => (
                 "SELECT id, wing, room, content, source_file, filed_at
@@ -2206,74 +2322,70 @@ impl Database {
         };
 
         let mut stmt = self.conn.prepare(sql)?;
-        let items: Vec<Value> = stmt
+        let items: Vec<ExportedDrawerRow> = stmt
             .query_map(rusqlite::params_from_iter(params.iter()), |r| {
-                Ok(json!({
-                    "id": r.get::<_, String>(0)?,
-                    "wing": r.get::<_, String>(1)?,
-                    "room": r.get::<_, String>(2)?,
-                    "content": r.get::<_, String>(3)?,
-                    "source_file": r.get::<_, Option<String>>(4)?,
-                    "filed_at": r.get::<_, Option<String>>(5)?,
-                }))
+                Ok(ExportedDrawerRow {
+                    id: r.get(0)?,
+                    wing: r.get(1)?,
+                    room: r.get(2)?,
+                    content: r.get(3)?,
+                    source_file: r.get(4)?,
+                    filed_at: r.get(5)?,
+                })
             })
-            .map(|iter| iter.filter_map(|r| r.ok()).collect())
+            .map(|iter| iter.filter_map(Result::ok).collect())
             .unwrap_or_default();
 
-        let lines: Vec<String> = items.into_iter().map(|v| v.to_string()).collect();
+        let lines: Vec<String> = items
+            .iter()
+            .filter_map(|v| serde_json::to_string(v).ok())
+            .collect();
         Ok(lines.join("\n"))
     }
 
     /// Export all knowledge graph triples as JSON.
-    pub fn export_kg(&self) -> Result<Value> {
+    pub fn export_kg(&self) -> Result<ExportKgResult> {
         let mut stmt = self.conn.prepare(
             "SELECT subject, predicate, object, valid_from, valid_until, source_closet
              FROM triples ORDER BY subject",
         )?;
-        let triples: Vec<Value> = stmt
+        let triples: Vec<ExportedTriple> = stmt
             .query_map([], |r| {
-                let mut j = json!({
-                    "subject": r.get::<_, String>(0)?,
-                    "predicate": r.get::<_, String>(1)?,
-                    "object": r.get::<_, String>(2)?,
-                });
-                if let Ok(Some(vf)) = r.get::<_, Option<String>>(3) {
-                    j["valid_from"] = json!(vf);
-                }
-                if let Ok(Some(vu)) = r.get::<_, Option<String>>(4) {
-                    j["valid_until"] = json!(vu);
-                }
-                if let Ok(Some(sc)) = r.get::<_, Option<String>>(5) {
-                    j["source_closet"] = json!(sc);
-                }
-                Ok(j)
+                Ok(ExportedTriple {
+                    subject: r.get(0)?,
+                    predicate: r.get(1)?,
+                    object: r.get(2)?,
+                    valid_from: r.get(3)?,
+                    valid_until: r.get(4)?,
+                    source_closet: r.get(5)?,
+                })
             })
-            .map(|iter| iter.filter_map(|r| r.ok()).collect())
+            .map(|iter| iter.filter_map(Result::ok).collect())
             .unwrap_or_default();
 
-        Ok(json!({"triples": triples, "count": triples.len()}))
+        let count = triples.len();
+        Ok(ExportKgResult { triples, count })
     }
 
     /// Backup the palace database by copying the file.
     pub fn backup(&self, path: Option<&str>) -> Result<String> {
         let source = self.conn.path().unwrap_or("unknown").to_string();
-        let dest = match path {
-            Some(p) => p.to_string(),
-            None => {
-                let dir = std::path::Path::new(&source)
-                    .parent()
-                    .unwrap_or(std::path::Path::new("."))
-                    .join("backups");
-                std::fs::create_dir_all(&dir)?;
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                dir.join(format!("palace-backup-{ts}.db"))
-                    .to_str()
-                    .unwrap_or("backup.db")
-                    .to_string()
-            }
+        let dest = if let Some(p) = path {
+            p.to_string()
+        } else {
+            let dir = std::path::Path::new(&source)
+                .parent()
+                .unwrap_or(std::path::Path::new("."))
+                .join("backups");
+            std::fs::create_dir_all(&dir)?;
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            dir.join(format!("palace-backup-{ts}.db"))
+                .to_str()
+                .unwrap_or("backup.db")
+                .to_string()
         };
         std::fs::copy(&source, &dest)?;
         Ok(dest)
@@ -2292,9 +2404,9 @@ impl Database {
     // ── integrity check ────────────────────────────────────────────────────────
 
     /// Run integrity checks across all indices. Returns a report of any issues found.
-    pub fn integrity_check(&self) -> Result<Value> {
+    #[allow(clippy::unnecessary_wraps)] // Public API returns Result for forward compatibility
+    pub fn integrity_check(&self) -> Result<IntegrityReport> {
         let mut issues = Vec::new();
-        let mut checks = serde_json::Map::new();
 
         // Check FTS ↔ drawers parity
         let drawer_count = self.get_drawer_count();
@@ -2302,8 +2414,6 @@ impl Database {
             .conn
             .query_row("SELECT COUNT(*) FROM drawers_fts", [], |r| r.get(0))
             .unwrap_or(0);
-        checks.insert("drawers".to_string(), json!(drawer_count));
-        checks.insert("fts_rows".to_string(), json!(fts_count));
         if drawer_count != fts_count {
             issues.push(format!(
                 "FTS index drift: {drawer_count} drawers, {fts_count} FTS rows"
@@ -2318,38 +2428,39 @@ impl Database {
             .conn
             .query_row("SELECT COUNT(*) FROM vec_embedded", [], |r| r.get(0))
             .unwrap_or(0);
-        checks.insert("embedded".to_string(), json!(embedded_count));
         if drawer_count != embedded_count {
             issues.push(format!(
                 "Embedding gap: {drawer_count} drawers, {embedded_count} embedded"
             ));
         }
 
-        // Check triples table exists
         let triple_count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM triples", [], |r| r.get(0))
             .unwrap_or(0);
-        checks.insert("triples".to_string(), json!(triple_count));
-
-        // Check tunnels table exists
         let tunnel_count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM tunnels", [], |r| r.get(0))
             .unwrap_or(0);
-        checks.insert("tunnels".to_string(), json!(tunnel_count));
 
-        Ok(json!({
-            "healthy": issues.is_empty(),
-            "counts": checks,
-            "issues": issues,
-        }))
+        Ok(IntegrityReport {
+            healthy: issues.is_empty(),
+            counts: IntegrityCounts {
+                drawers: drawer_count,
+                fts_rows: fts_count,
+                embedded: embedded_count,
+                triples: triple_count,
+                tunnels: tunnel_count,
+            },
+            issues,
+        })
     }
 
     // ── tunnel CRUD ────────────────────────────────────────────────────────────
 
     /// Create an explicit cross-wing tunnel. Idempotent: returns existing ID
     /// if a tunnel between the same (source, target) already exists.
+    #[allow(clippy::too_many_arguments)] // Legacy public signature (6 args); kept until Phase 31
     pub fn create_tunnel(
         &self,
         source_wing: &str,
@@ -2396,7 +2507,7 @@ impl Database {
         let hash = md5::compute(
             format!("{source_wing}{source_room}{target_wing}{target_room}").as_bytes(),
         );
-        let id = format!("tunnel_{:x}", hash);
+        let id = format!("tunnel_{hash:x}");
         self.conn.execute(
             "INSERT INTO tunnels (id, source_wing, source_room, target_wing, target_room, label, source_drawer_id, target_drawer_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -2415,21 +2526,35 @@ impl Database {
     }
 
     /// List explicit tunnels, optionally filtered by wing.
-    pub fn list_tunnels(&self, wing: Option<&str>) -> Result<Value> {
+    pub fn list_tunnels(&self, wing: Option<&str>) -> Result<ListTunnelsResult> {
         let sql = match wing {
             Some(_) => "SELECT id, source_wing, source_room, target_wing, target_room, label, created_at FROM tunnels WHERE source_wing=?1 OR target_wing=?1 ORDER BY created_at DESC",
             None => "SELECT id, source_wing, source_room, target_wing, target_room, label, created_at FROM tunnels ORDER BY created_at DESC",
         };
         let mut stmt = self.conn.prepare(sql)?;
-        let rows: Vec<Value> = match wing {
-            Some(w) => stmt.query_map(params![w], |r| {
-                Ok(json!({"id": r.get::<_,String>(0)?,"source_wing": r.get::<_,String>(1)?,"source_room": r.get::<_,String>(2)?,"target_wing": r.get::<_,String>(3)?,"target_room": r.get::<_,String>(4)?,"label": r.get::<_,Option<String>>(5)?.unwrap_or_default(),"created_at": r.get::<_,Option<String>>(6)?}))
-            }).map(|iter| iter.filter_map(|r| r.ok()).collect()).unwrap_or_default(),
-            None => stmt.query_map([], |r| {
-                Ok(json!({"id": r.get::<_,String>(0)?,"source_wing": r.get::<_,String>(1)?,"source_room": r.get::<_,String>(2)?,"target_wing": r.get::<_,String>(3)?,"target_room": r.get::<_,String>(4)?,"label": r.get::<_,Option<String>>(5)?.unwrap_or_default(),"created_at": r.get::<_,Option<String>>(6)?}))
-            }).map(|iter| iter.filter_map(|r| r.ok()).collect()).unwrap_or_default(),
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok(ExplicitTunnel {
+                id: r.get(0)?,
+                source_wing: r.get(1)?,
+                source_room: r.get(2)?,
+                target_wing: r.get(3)?,
+                target_room: r.get(4)?,
+                label: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                created_at: r.get(6)?,
+            })
         };
-        Ok(json!({"tunnels": rows, "count": rows.len()}))
+        let tunnels: Vec<ExplicitTunnel> = match wing {
+            Some(w) => stmt
+                .query_map(params![w], map_row)
+                .map(|iter| iter.filter_map(Result::ok).collect())
+                .unwrap_or_default(),
+            None => stmt
+                .query_map([], map_row)
+                .map(|iter| iter.filter_map(Result::ok).collect())
+                .unwrap_or_default(),
+        };
+        let count = tunnels.len();
+        Ok(ListTunnelsResult { tunnels, count })
     }
 
     /// Delete an explicit tunnel by ID.
@@ -2444,37 +2569,56 @@ impl Database {
     }
 
     /// Follow tunnels from a wing/room to see connected drawers in other wings.
-    pub fn follow_tunnels(&self, wing: &str, room: &str) -> Result<Value> {
+    pub fn follow_tunnels(&self, wing: &str, room: &str) -> Result<FollowTunnelsResult> {
         let mut stmt = self.conn.prepare(
             "SELECT source_wing, source_room, target_wing, target_room, label FROM tunnels
              WHERE (source_wing=?1 AND source_room=?2) OR (target_wing=?1 AND target_room=?2)",
         )?;
-        let tunnels: Vec<Value> = stmt.query_map(params![wing, room], |r| {
-            Ok(json!({"source_wing": r.get::<_,String>(0)?,"source_room": r.get::<_,String>(1)?,"target_wing": r.get::<_,String>(2)?,"target_room": r.get::<_,String>(3)?,"label": r.get::<_,Option<String>>(4)?.unwrap_or_default()}))
-        }).map(|iter| iter.filter_map(|r| r.ok()).collect()).unwrap_or_default();
+        let tunnels: Vec<FollowedTunnel> = stmt
+            .query_map(params![wing, room], |r| {
+                Ok(FollowedTunnel {
+                    source_wing: r.get(0)?,
+                    source_room: r.get(1)?,
+                    target_wing: r.get(2)?,
+                    target_room: r.get(3)?,
+                    label: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                })
+            })
+            .map(|iter| iter.filter_map(Result::ok).collect())
+            .unwrap_or_default();
 
-        Ok(json!({"wing": wing, "room": room, "tunnels": tunnels, "count": tunnels.len()}))
+        let count = tunnels.len();
+        Ok(FollowTunnelsResult {
+            wing: wing.to_string(),
+            room: room.to_string(),
+            tunnels,
+            count,
+        })
     }
 
     // ── drawer CRUD completeness ───────────────────────────────────────────────
 
     /// Fetch a single drawer by ID with full content.
-    pub fn get_drawer(&self, drawer_id: &str) -> Result<Value> {
-        let row: Option<DrawerMeta> = self
+    pub fn get_drawer(&self, drawer_id: &str) -> Result<DrawerDetail> {
+        let row: Option<DrawerDetail> = self
             .conn
             .query_row(
                 "SELECT wing, room, content, source_file, filed_at FROM drawers WHERE id=?1",
                 params![drawer_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok(DrawerDetail {
+                        id: drawer_id.to_string(),
+                        wing: r.get(0)?,
+                        room: r.get(1)?,
+                        content: r.get(2)?,
+                        source_file: r.get(3)?,
+                        filed_at: r.get(4)?,
+                    })
+                },
             )
             .optional()?;
 
-        match row {
-            Some((w, r, c, sf, ft)) => Ok(
-                json!({"id": drawer_id, "wing": w, "room": r, "content": c, "source_file": sf, "filed_at": ft}),
-            ),
-            None => Err(anyhow!("DrawerNotFound")),
-        }
+        row.ok_or_else(|| PalaceError::DrawerNotFound(drawer_id.to_string()).into())
     }
 
     /// Paginated drawer listing with wing/room filters.
@@ -2485,10 +2629,11 @@ impl Database {
         room: Option<&str>,
         limit: usize,
         offset: usize,
-    ) -> Result<Value> {
+    ) -> Result<ListDrawersResult> {
         self.list_drawers_range(wing, room, limit, offset, None, None, false)
     }
 
+    // Legacy shim with 7 params; will be replaced by typed request struct in Phase 31.
     #[allow(clippy::too_many_arguments)]
     pub fn list_drawers_range(
         &self,
@@ -2499,7 +2644,7 @@ impl Database {
         since: Option<&str>,
         before: Option<&str>,
         include_expired: bool,
-    ) -> Result<Value> {
+    ) -> Result<ListDrawersResult> {
         let (filter_sql, filter_params) = Self::build_filter_clause(wing, room, 1);
         let (date_sql, date_params) =
             Self::build_date_clause(since, before, 1 + filter_params.len());
@@ -2521,7 +2666,10 @@ impl Database {
             .unwrap_or(0);
 
         let sql = format!(
-            "SELECT id, wing, room, content, source_file, filed_at, authored_at FROM drawers d WHERE 1=1{filter_sql}{date_sql}{exp_sql} ORDER BY COALESCE(authored_at, filed_at) DESC LIMIT {limit} OFFSET {offset}"
+            "SELECT id, wing, room, content, source_file, filed_at, authored_at,
+                    (expires_at IS NOT NULL AND expires_at <= datetime('now'))
+             FROM drawers d WHERE 1=1{filter_sql}{date_sql}{exp_sql}
+             ORDER BY COALESCE(authored_at, filed_at) DESC LIMIT {limit} OFFSET {offset}"
         );
         let mut stmt = self
             .conn
@@ -2529,17 +2677,247 @@ impl Database {
             .map_err(|_| anyhow!("query error"))?;
         let mut all_params = filter_params;
         all_params.extend(date_params);
-        let mut rows: Vec<Value> = stmt.query_map(rusqlite::params_from_iter(all_params.iter()), |r| {
-            let doc: String = r.get(3)?;
-            let preview: String = doc.chars().take(200).collect();
-            Ok(json!({"id": r.get::<_,String>(0)?,"wing": r.get::<_,String>(1)?,"room": r.get::<_,String>(2)?,"content_preview": preview,"source_file": r.get::<_,Option<String>>(4)?,"filed_at": r.get::<_,Option<String>>(5)?,"authored_at": r.get::<_,Option<String>>(6)?}))
-        }).map(|iter| iter.filter_map(|r| r.ok()).collect()).unwrap_or_default();
+        let drawers: Vec<DrawerSummary> = stmt
+            .query_map(rusqlite::params_from_iter(all_params.iter()), |r| {
+                let doc: String = r.get(3)?;
+                let content_preview: String = doc.chars().take(200).collect();
+                let is_expired: bool = r.get(7)?;
+                Ok(DrawerSummary {
+                    id: r.get(0)?,
+                    wing: r.get(1)?,
+                    room: r.get(2)?,
+                    content_preview,
+                    source_file: r.get(4)?,
+                    filed_at: r.get(5)?,
+                    authored_at: r.get(6)?,
+                    expired: (include_expired && is_expired).then_some(true),
+                })
+            })
+            .map(|iter| iter.filter_map(Result::ok).collect())
+            .unwrap_or_default();
 
-        if include_expired {
-            self.annotate_expired(&mut rows);
+        Ok(ListDrawersResult {
+            drawers,
+            total,
+            limit,
+            offset,
+        })
+    }
+}
+
+struct ReplaceRow {
+    id: String,
+    rowid: i64,
+    content: String,
+    wing: String,
+    room: String,
+}
+
+#[derive(Default)]
+struct TunnelRoomInfo {
+    wings: std::collections::HashSet<String>,
+    count: i64,
+    recent: String,
+}
+
+#[derive(Default)]
+struct RoomData {
+    wings: Vec<String>,
+    count: i64,
+}
+
+fn bfs_rooms(
+    room_map: &HashMap<String, RoomData>,
+    start_room: &str,
+    max_hops: usize,
+) -> Vec<TraverseEntry> {
+    use std::collections::HashSet;
+
+    let start_data = &room_map[start_room];
+    let mut results = vec![TraverseEntry {
+        room: start_room.to_string(),
+        wings: start_data.wings.clone(),
+        count: start_data.count,
+        hop: 0,
+    }];
+    let mut visited: HashSet<String> = HashSet::from([start_room.to_string()]);
+    let mut frontier: Vec<(String, usize)> = vec![(start_room.to_string(), 0)];
+    let mut fi = 0;
+
+    while fi < frontier.len() {
+        let (current_room, depth) = frontier[fi].clone();
+        fi += 1;
+        if depth >= max_hops {
+            continue;
         }
+        let current_wings: HashSet<&str> = room_map[current_room.as_str()]
+            .wings
+            .iter()
+            .map(String::as_str)
+            .collect();
+        for (candidate, data) in room_map {
+            if visited.contains(candidate)
+                || !data
+                    .wings
+                    .iter()
+                    .any(|w| current_wings.contains(w.as_str()))
+            {
+                continue;
+            }
+            visited.insert(candidate.clone());
+            results.push(TraverseEntry {
+                room: candidate.clone(),
+                wings: data.wings.clone(),
+                count: data.count,
+                hop: depth + 1,
+            });
+            if depth + 1 < max_hops {
+                frontier.push((candidate.clone(), depth + 1));
+            }
+        }
+    }
+    results.sort_by(|a, b| a.hop.cmp(&b.hop).then_with(|| b.count.cmp(&a.count)));
+    results
+}
 
-        Ok(json!({"drawers": rows, "total": total, "limit": limit, "offset": offset}))
+fn retain_by_max_distance(hits: &mut Vec<RawHit>, max_distance: Option<f64>) {
+    if let Some(max_d) = max_distance {
+        hits.retain(|h| h.score <= max_d);
+    }
+}
+
+fn parent_dir_corroborated(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if !parent.is_dir() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|e| e.metadata().is_ok_and(|m| m.is_file()))
+}
+
+struct HybridMeta {
+    hit: RawHit,
+    distance: Option<f64>,
+}
+
+type RrfFusionResult = (HashMap<String, f64>, HashMap<String, HybridMeta>);
+
+fn fuse_rrf_hits(vec_hits: Vec<RawHit>, fts_hits: Vec<RawHit>) -> RrfFusionResult {
+    const K: f64 = 60.0;
+    let mut scores: HashMap<String, f64> = HashMap::new();
+    let mut meta: HashMap<String, HybridMeta> = HashMap::new();
+
+    for (i, hit) in vec_hits.into_iter().enumerate() {
+        *scores.entry(hit.id.clone()).or_insert(0.0) += 1.0 / (K + usize_to_f64(i) + 1.0);
+        let dist = hit.score;
+        meta.entry(hit.id.clone()).or_insert(HybridMeta {
+            hit,
+            distance: Some(dist),
+        });
+    }
+    for (i, hit) in fts_hits.into_iter().enumerate() {
+        *scores.entry(hit.id.clone()).or_insert(0.0) += 1.0 / (K + usize_to_f64(i) + 1.0);
+        meta.entry(hit.id.clone()).or_insert(HybridMeta {
+            hit,
+            distance: None,
+        });
+    }
+    (scores, meta)
+}
+
+fn apply_recency_boost(scores: &mut HashMap<String, f64>, meta: &HashMap<String, HybridMeta>) {
+    let now = Database::now_epoch_secs();
+    let half_life = Database::recency_half_life();
+    let weight = Database::recency_weight();
+
+    for (id, score) in scores {
+        if let Some(m) = meta.get(id) {
+            if let Some(age_secs) = parse_filed_at_age(&m.hit.filed_at, now) {
+                let boost = 1.0 / (1.0 + age_secs / half_life);
+                *score *= 1.0 + weight * boost;
+            }
+        }
+    }
+}
+
+fn apply_keyword_and_phrase_boost(
+    query: &str,
+    scores: &mut HashMap<String, f64>,
+    meta: &HashMap<String, HybridMeta>,
+) {
+    let kw_weight = Database::keyword_weight();
+    let phrase_weight = Database::phrase_weight();
+    let phrases = extract_quoted_phrases(query);
+
+    for (id, score) in scores {
+        if let Some(m) = meta.get(id) {
+            let overlap = keyword_overlap(query, &m.hit.content);
+            if overlap.is_finite() {
+                *score *= 1.0 + kw_weight * overlap;
+            }
+            if !phrases.is_empty() {
+                let lower = m.hit.content.to_lowercase();
+                if phrases.iter().any(|p| lower.contains(&p.to_lowercase())) {
+                    *score *= 1.0 + phrase_weight;
+                }
+            }
+        }
+    }
+}
+
+fn rank_and_paginate_hits(
+    scores: HashMap<String, f64>,
+    meta: &HashMap<String, HybridMeta>,
+    offset: usize,
+    limit: usize,
+    include_expired: bool,
+) -> SearchResponse {
+    let mut ranked: Vec<(String, f64)> = scores.into_iter().collect();
+    ranked.sort_by(
+        |a, b| match b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal) {
+            std::cmp::Ordering::Equal => {
+                let fa = meta.get(&a.0).map_or("", |m| m.hit.filed_at.as_str());
+                let fb = meta.get(&b.0).map_or("", |m| m.hit.filed_at.as_str());
+                fb.cmp(fa).then_with(|| a.0.cmp(&b.0))
+            }
+            ord @ (std::cmp::Ordering::Less | std::cmp::Ordering::Greater) => ord,
+        },
+    );
+
+    let total = ranked.len();
+    let results: Vec<SearchHit> = ranked
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .filter_map(|(id, score)| {
+            let m = meta.get(&id)?;
+            Some(SearchHit {
+                id,
+                wing: m.hit.wing.clone(),
+                room: m.hit.room.clone(),
+                content: m.hit.content.clone(),
+                filed_at: m.hit.filed_at.clone(),
+                source_file: m.hit.source_file.clone(),
+                rank: score,
+                distance: m.distance,
+                similarity: m.distance.map(|d| 1.0 - d / 2.0),
+                expired: (include_expired && m.hit.expired).then_some(true),
+                possibly_superseded_by: None,
+            })
+        })
+        .collect();
+
+    SearchResponse {
+        results,
+        total,
+        limit,
+        offset,
     }
 }
 
@@ -2574,32 +2952,9 @@ fn normalize_expires_at(s: &str) -> String {
 }
 
 /// Parse a `filed_at` string (format "YYYY-MM-DD HH:MM:SS" or ISO) into seconds
-/// since epoch, then return the age relative to `now_secs`. Returns None on parse failure.
+/// since epoch, then return the age relative to `now_secs`. Returns `None` on parse failure.
 fn parse_filed_at_age(filed_at: &str, now_secs: f64) -> Option<f64> {
-    if filed_at.is_empty() {
-        return None;
-    }
-    let ts = filed_at.trim();
-    // Normalize: try ISO 8601 or "YYYY-MM-DD HH:MM:SS"
-    let normalized: String = ts.replace('T', " ");
-    let parts: Vec<&str> = normalized.split(&[' ', '-', ':'][..]).collect();
-
-    if parts.len() < 3 {
-        return None;
-    }
-
-    let year: i32 = parts[0].parse().ok()?;
-    let month: u32 = parts[1].parse().ok()?;
-    let day: u32 = parts[2].parse().ok()?;
-    let hour: u32 = parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
-    let min: u32 = parts.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
-    let sec: u32 = parts.get(5).and_then(|s| s.parse().ok()).unwrap_or(0);
-
-    // days from 1970-01-01 (simplified: assume all months are ~30.44 days)
-    let days = (year - 1970) as f64 * 365.25 + (month - 1) as f64 * 30.44 + day as f64;
-    let epoch_secs = days * 86400.0 + hour as f64 * 3600.0 + min as f64 * 60.0 + sec as f64;
-
-    Some((now_secs - epoch_secs).max(0.0))
+    filed_at_epoch(filed_at).map(|epoch_secs| (now_secs - epoch_secs).max(0.0))
 }
 
 fn filed_at_epoch(filed_at: &str) -> Option<f64> {
@@ -2618,8 +2973,10 @@ fn filed_at_epoch(filed_at: &str) -> Option<f64> {
     let hour: u32 = parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
     let min: u32 = parts.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
     let sec: u32 = parts.get(5).and_then(|s| s.parse().ok()).unwrap_or(0);
-    let days = (year - 1970) as f64 * 365.25 + (month - 1) as f64 * 30.44 + day as f64;
-    Some(days * 86400.0 + hour as f64 * 3600.0 + min as f64 * 60.0 + sec as f64)
+    let days = f64::from(year - 1970) * 365.25
+        + f64::from(month.saturating_sub(1)) * 30.44
+        + f64::from(day);
+    Some(days * 86400.0 + f64::from(hour) * 3600.0 + f64::from(min) * 60.0 + f64::from(sec))
 }
 
 fn token_jaccard(a: &str, b: &str) -> f64 {
@@ -2627,7 +2984,7 @@ fn token_jaccard(a: &str, b: &str) -> f64 {
         s.to_lowercase()
             .split(|c: char| !c.is_alphanumeric())
             .filter(|t| t.len() > 1)
-            .map(|t| t.to_string())
+            .map(ToString::to_string)
             .collect::<std::collections::HashSet<_>>()
     };
     let sa = tok(a);
@@ -2638,8 +2995,8 @@ fn token_jaccard(a: &str, b: &str) -> f64 {
     if sa.is_empty() || sb.is_empty() {
         return 0.0;
     }
-    let inter = sa.intersection(&sb).count() as f64;
-    let union = sa.union(&sb).count() as f64;
+    let inter = usize_to_f64(sa.intersection(&sb).count());
+    let union = usize_to_f64(sa.union(&sb).count());
     if union == 0.0 {
         0.0
     } else {
@@ -2647,50 +3004,32 @@ fn token_jaccard(a: &str, b: &str) -> f64 {
     }
 }
 
-fn annotate_contradictions(results: &mut [Value]) {
+fn annotate_contradictions(results: &mut [SearchHit]) {
+    const THRESHOLD: f64 = 0.9;
+    const DAY: f64 = 86400.0;
     let n = results.len().min(10);
     if n < 2 {
         return;
     }
-    const THRESHOLD: f64 = 0.9;
-    const DAY: f64 = 86400.0;
     for i in 0..n {
         for j in (i + 1)..n {
-            let ci = results[i]
-                .get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let cj = results[j]
-                .get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if token_jaccard(ci, cj) < THRESHOLD {
+            if token_jaccard(&results[i].content, &results[j].content) < THRESHOLD {
                 continue;
             }
-            let ei = results[i]
-                .get("filed_at")
-                .and_then(|v| v.as_str())
-                .and_then(filed_at_epoch);
-            let ej = results[j]
-                .get("filed_at")
-                .and_then(|v| v.as_str())
-                .and_then(filed_at_epoch);
-            let (Some(ei), Some(ej)) = (ei, ej) else {
+            let (Some(ei), Some(ej)) = (
+                filed_at_epoch(&results[i].filed_at),
+                filed_at_epoch(&results[j].filed_at),
+            ) else {
                 continue;
             };
             if (ei - ej).abs() <= DAY {
                 continue;
             }
             let (older, newer) = if ei < ej { (i, j) } else { (j, i) };
-            let newer_id = results[newer]
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            if newer_id.is_empty() {
-                continue;
+            let newer_id = results[newer].id.clone();
+            if !newer_id.is_empty() {
+                results[older].possibly_superseded_by = Some(newer_id);
             }
-            results[older]["possibly_superseded_by"] = json!(newer_id);
         }
     }
 }
@@ -2707,7 +3046,7 @@ const SEARCH_STOPWORDS: &[&str] = &[
 fn tokenize_query(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
-        .map(|t| t.to_lowercase())
+        .map(str::to_lowercase)
         .filter(|t| !SEARCH_STOPWORDS.contains(&t.as_str()))
         .collect()
 }
@@ -2726,7 +3065,7 @@ fn keyword_overlap(query: &str, content: &str) -> f64 {
                 .any(|w| w == t.as_str())
         })
         .count();
-    hits as f64 / q_tokens.len() as f64
+    usize_to_f64(hits) / usize_to_f64(q_tokens.len())
 }
 
 fn extract_quoted_phrases(query: &str) -> Vec<String> {
@@ -2811,6 +3150,7 @@ fn quote_unsafe_fts_token(tok: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use tempfile::TempDir;
 
     // Helper: create a fresh test palace in a temp directory
@@ -3365,9 +3705,8 @@ mod tests {
         db.add_drawer("foo", "b", "c", None, "test", None).unwrap();
         db.add_drawer("bar", "x", "c", None, "test", None).unwrap();
         let counts = db.get_wing_counts().unwrap();
-        let map = counts.as_object().unwrap();
-        assert_eq!(map["foo"].as_i64().unwrap(), 2);
-        assert_eq!(map["bar"].as_i64().unwrap(), 1);
+        assert_eq!(counts["foo"], 2);
+        assert_eq!(counts["bar"], 1);
     }
 
     #[test]
@@ -3380,9 +3719,8 @@ mod tests {
         db.add_drawer("w", "bedroom", "c2", None, "test", None)
             .unwrap();
         let counts = db.get_room_counts(Some("w")).unwrap();
-        let map = counts.as_object().unwrap();
-        assert_eq!(map["bedroom"].as_i64().unwrap(), 2);
-        assert_eq!(map["kitchen"].as_i64().unwrap(), 1);
+        assert_eq!(counts["bedroom"], 2);
+        assert_eq!(counts["kitchen"], 1);
     }
 
     #[test]
@@ -3392,9 +3730,8 @@ mod tests {
         db.add_drawer("w1", "r2", "c", None, "test", None).unwrap();
         db.add_drawer("w2", "r1", "c", None, "test", None).unwrap();
         let tax = db.get_taxonomy().unwrap();
-        let map = tax.as_object().unwrap();
-        assert!(map.contains_key("w1"));
-        assert!(map.contains_key("w2"));
+        assert!(tax.contains_key("w1"));
+        assert!(tax.contains_key("w2"));
     }
 
     // ── diary ───────────────────────────────────────────────────────────────────
@@ -3403,9 +3740,8 @@ mod tests {
     fn test_get_diary_entries_empty() {
         let (_dir, db) = test_db();
         let data = db.get_diary_entries("nonexistent", 10).unwrap();
-        let entries = data["entries"].as_array().unwrap();
-        assert!(entries.is_empty());
-        assert_eq!(data["total"].as_i64().unwrap(), 0);
+        assert!(data.entries.is_empty());
+        assert_eq!(data.total, 0);
     }
 
     #[test]
@@ -3431,9 +3767,8 @@ mod tests {
         )
         .unwrap();
         let data = db.get_diary_entries("wing_testagent", 10).unwrap();
-        let entries = data["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 2);
-        assert_eq!(data["showing"].as_i64().unwrap(), 2);
+        assert_eq!(data.entries.len(), 2);
+        assert_eq!(data.showing, 2);
     }
 
     #[test]
@@ -3449,10 +3784,9 @@ mod tests {
         )
         .unwrap();
         let data = db.get_diary_entries("wing_testagent", 1).unwrap();
-        let entries = data["entries"].as_array().unwrap();
-        let entry = &entries[0];
-        assert_eq!(entry["topic"].as_str().unwrap(), "debug");
-        assert_eq!(entry["content"].as_str().unwrap(), "fixed a crash");
+        let entry = &data.entries[0];
+        assert_eq!(entry.topic, "debug");
+        assert_eq!(entry.content, "fixed a crash");
     }
 
     // ── update_drawer ───────────────────────────────────────────────────────────
@@ -3546,19 +3880,20 @@ mod tests {
         db.add_drawer("wing_a", "room-beta", "content", None, "test", None)
             .unwrap();
         let result = db.traverse("room-start", 2).unwrap();
-        let connections = result["connections"].as_array().unwrap();
+        let TraverseResult::Found { connections, .. } = result else {
+            panic!("expected Found");
+        };
         assert!(!connections.is_empty());
         // Start room should be at hop 0
-        assert_eq!(connections[0]["room"], "room-start");
-        assert_eq!(connections[0]["hop"], 0);
+        assert_eq!(connections[0].room, "room-start");
+        assert_eq!(connections[0].hop, 0);
     }
 
     #[test]
     fn test_traverse_missing_room() {
         let (_dir, db) = test_db();
         let result = db.traverse("nonexistent-room", 2).unwrap();
-        assert!(result["error"].as_str().is_some());
-        assert!(result["suggestions"].as_array().is_some());
+        assert!(matches!(result, TraverseResult::NotFound { .. }));
     }
 
     #[test]
@@ -3583,19 +3918,24 @@ mod tests {
             .unwrap();
 
         // max_hops=1: room-a → room-b, room-c only (shared wing_a)
-        let r1 = db.traverse("room-a", 1).unwrap();
-        for conn in r1["connections"].as_array().unwrap() {
-            assert!(conn["hop"].as_u64().unwrap() <= 1);
+        let TraverseResult::Found {
+            connections: c1, ..
+        } = db.traverse("room-a", 1).unwrap()
+        else {
+            panic!("expected Found");
+        };
+        for conn in &c1 {
+            assert!(conn.hop <= 1);
         }
 
         // max_hops=3: should reach room-e via room-a→room-b→room-d→room-e
-        let r3 = db.traverse("room-a", 3).unwrap();
-        let rooms: Vec<&str> = r3["connections"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| c["room"].as_str().unwrap())
-            .collect();
+        let TraverseResult::Found {
+            connections: c3, ..
+        } = db.traverse("room-a", 3).unwrap()
+        else {
+            panic!("expected Found");
+        };
+        let rooms: Vec<&str> = c3.iter().map(|c| c.room.as_str()).collect();
         assert!(rooms.contains(&"room-e"));
     }
 
@@ -3612,9 +3952,8 @@ mod tests {
             .unwrap();
 
         let result = db.find_tunnels(Some("wing_a"), Some("wing_b")).unwrap();
-        let tunnels = result["tunnels"].as_array().unwrap();
-        assert_eq!(tunnels.len(), 1);
-        assert_eq!(tunnels[0]["room"], "bridge-room");
+        assert_eq!(result.tunnels.len(), 1);
+        assert_eq!(result.tunnels[0].room, "bridge-room");
     }
 
     #[test]
@@ -3626,8 +3965,7 @@ mod tests {
             .unwrap();
 
         let result = db.find_tunnels(None, None).unwrap();
-        let tunnels = result["tunnels"].as_array().unwrap();
-        assert!(!tunnels.is_empty());
+        assert!(!result.tunnels.is_empty());
     }
 
     #[test]
@@ -3637,8 +3975,7 @@ mod tests {
             .unwrap();
 
         let result = db.find_tunnels(Some("wing_x"), Some("wing_y")).unwrap();
-        let tunnels = result["tunnels"].as_array().unwrap();
-        assert!(tunnels.is_empty());
+        assert!(result.tunnels.is_empty());
     }
 
     #[test]
@@ -3652,13 +3989,13 @@ mod tests {
             .unwrap();
 
         let stats = db.graph_stats().unwrap();
-        assert!(stats["total_rooms"].as_i64().unwrap() > 0);
-        assert!(stats["total_wings"].as_i64().unwrap() > 0);
-        assert!(stats["total_drawers"].as_i64().unwrap() > 0);
-        assert!(stats["tunnel_rooms"].as_i64().unwrap() >= 1);
-        assert!(stats["total_edges"].as_i64().unwrap() >= 1);
-        assert!(stats["rooms_per_wing"].as_object().is_some());
-        assert!(stats["top_tunnels"].as_array().is_some());
+        assert!(stats.total_rooms > 0);
+        assert!(stats.total_wings > 0);
+        assert!(stats.total_drawers > 0);
+        assert!(stats.tunnel_rooms >= 1);
+        assert!(stats.total_edges >= 1);
+        assert!(!stats.rooms_per_wing.is_empty());
+        assert!(!stats.top_tunnels.is_empty());
     }
 
     // ── recency search ─────────────────────────────────────────────────────────
@@ -4136,10 +4473,9 @@ mod tests {
                 .unwrap();
         }
         let results = db.list_recent(5, None, None).unwrap();
-        let arr = results.as_array().unwrap();
-        assert_eq!(arr.len(), 3);
+        assert_eq!(results.len(), 3);
         // Newest first
-        assert!(arr[0]["filed_at"].as_str().unwrap().contains("2024-01-03"));
+        assert!(results[0].filed_at.contains("2024-01-03"));
     }
 
     #[test]
@@ -4158,9 +4494,8 @@ mod tests {
             )
             .unwrap();
         let results = db.list_recent(5, None, Some("2024-01-01")).unwrap();
-        let arr = results.as_array().unwrap();
-        assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0]["id"], "new");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "new");
     }
 
     // ── sync state ────────────────────────────────────────────────────────────
@@ -4240,8 +4575,7 @@ mod tests {
         db.create_tunnel("wing_c", "r3", "wing_d", "r4", "")
             .unwrap();
         let result = db.list_tunnels(Some("wing_a")).unwrap();
-        let arr = result["tunnels"].as_array().unwrap();
-        assert_eq!(arr.len(), 1);
+        assert_eq!(result.tunnels.len(), 1);
     }
 
     #[test]
@@ -4258,8 +4592,7 @@ mod tests {
         db.create_tunnel("wing_a", "room_x", "wing_b", "room_y", "")
             .unwrap();
         let result = db.follow_tunnels("wing_a", "room_x").unwrap();
-        let arr = result["tunnels"].as_array().unwrap();
-        assert!(!arr.is_empty());
+        assert!(!result.tunnels.is_empty());
     }
 
     // ── drawer CRUD ────────────────────────────────────────────────────────────
@@ -4271,8 +4604,8 @@ mod tests {
             .add_drawer("w", "r", "full content here", None, "test", None)
             .unwrap();
         let result = db.get_drawer(&id).unwrap();
-        assert_eq!(result["content"], "full content here");
-        assert_eq!(result["wing"], "w");
+        assert_eq!(result.content, "full content here");
+        assert_eq!(result.wing, "w");
     }
 
     #[test]
@@ -4292,10 +4625,10 @@ mod tests {
             .unwrap();
         }
         let result = db.list_drawers(None, None, 2, 0).unwrap();
-        assert_eq!(result["total"], 5);
-        assert_eq!(result["limit"], 2);
-        assert_eq!(result["offset"], 0);
-        assert_eq!(result["drawers"].as_array().unwrap().len(), 2);
+        assert_eq!(result.total, 5);
+        assert_eq!(result.limit, 2);
+        assert_eq!(result.offset, 0);
+        assert_eq!(result.drawers.len(), 2);
     }
 
     #[test]
@@ -4362,8 +4695,8 @@ mod tests {
     fn test_vec0_health_on_fresh_db() {
         let (_dir, db) = test_db();
         let health = db.vec0_health();
-        assert_eq!(health["drawer_count"], 0);
-        assert_eq!(health["embedded_count"], 0);
+        assert_eq!(health.drawer_count, 0);
+        assert_eq!(health.embedded_count, 0);
     }
 
     #[test]
@@ -4375,9 +4708,9 @@ mod tests {
         }
         // Fresh adds don't embed (no embedder), so gap should be 100%
         let health = db.vec0_health();
-        assert_eq!(health["drawer_count"].as_i64().unwrap(), 5);
+        assert_eq!(health.drawer_count, 5);
         // embedded_count will be 0 without embedder in tests
-        assert!(health["gap_pct"].as_f64().unwrap() >= 0.0);
+        assert!(health.gap_pct >= 0.0);
     }
 
     // ── integration-style cross-tool tests ─────────────────────────────────────
@@ -4388,11 +4721,8 @@ mod tests {
         db.add_drawer("w", "r", "content", None, "test", None)
             .unwrap();
         let result = db.integrity_check().unwrap();
-        assert!(result["counts"]["drawers"].as_i64().unwrap() >= 1);
-        assert!(
-            result["issues"].as_array().unwrap().is_empty()
-                || result["counts"]["fts_rows"].as_i64().unwrap() >= 1
-        );
+        assert!(result.counts.drawers >= 1);
+        assert!(result.issues.is_empty() || result.counts.fts_rows >= 1);
     }
 
     #[test]
@@ -4438,7 +4768,7 @@ mod tests {
         db.create_tunnel("wing_a", "room_x", "wing_b", "room_y", "concept-link")
             .unwrap();
         let result = db.follow_tunnels("wing_a", "room_x").unwrap();
-        assert!(!result["tunnels"].as_array().unwrap().is_empty());
+        assert!(!result.tunnels.is_empty());
     }
 
     #[test]
@@ -4469,8 +4799,8 @@ mod tests {
                 .unwrap();
         }
         let result = db.list_drawers(None, None, 10, 0).unwrap();
-        assert_eq!(result["total"], 3);
-        assert_eq!(result["drawers"].as_array().unwrap().len(), 3);
+        assert_eq!(result.total, 3);
+        assert_eq!(result.drawers.len(), 3);
     }
 
     #[test]
@@ -4479,25 +4809,33 @@ mod tests {
         db.upsert_drawer("my-id", "w", "r", "original", None, "test", None, None)
             .unwrap();
         let r = db.get_drawer("my-id").unwrap();
-        assert_eq!(r["content"], "original");
+        assert_eq!(r.content, "original");
         // Upsert (replace)
         db.upsert_drawer("my-id", "w", "r", "updated!", None, "test", None, None)
             .unwrap();
         let r2 = db.get_drawer("my-id").unwrap();
-        assert_eq!(r2["content"], "updated!");
+        assert_eq!(r2.content, "updated!");
     }
 
     #[test]
     fn test_checkpoint_files_non_duplicates() {
         let (_dir, db) = test_db();
         let items = vec![
-            json!({"wing": "w", "room": "r", "content": "first unique checkpoint"}),
-            json!({"wing": "w", "room": "r", "content": "second unique checkpoint"}),
+            CheckpointItem {
+                wing: "w".into(),
+                room: "r".into(),
+                content: "first unique checkpoint".into(),
+            },
+            CheckpointItem {
+                wing: "w".into(),
+                room: "r".into(),
+                content: "second unique checkpoint".into(),
+            },
         ];
-        let (added, dups, errs) = db.checkpoint(&items, 0.9, "test", None);
-        assert_eq!(added.len(), 2);
-        assert!(dups.is_empty());
-        assert!(errs.is_empty());
+        let cp = db.checkpoint(&items, 0.9, "test", None);
+        assert_eq!(cp.added.len(), 2);
+        assert!(cp.duplicates.is_empty());
+        assert!(cp.errors.is_empty());
     }
 
     #[test]
@@ -4505,23 +4843,35 @@ mod tests {
         let (_dir, db) = test_db();
         db.add_drawer("w", "r", "already filed unique body", None, "test", None)
             .unwrap();
-        let items = vec![json!({"wing": "w", "room": "r", "content": "already filed unique body"})];
-        let (added, dups, errs) = db.checkpoint(&items, 0.9, "test", None);
-        assert!(added.is_empty());
-        assert_eq!(dups.len(), 1);
-        assert!(errs.is_empty());
+        let items = vec![CheckpointItem {
+            wing: "w".into(),
+            room: "r".into(),
+            content: "already filed unique body".into(),
+        }];
+        let cp = db.checkpoint(&items, 0.9, "test", None);
+        assert!(cp.added.is_empty());
+        assert_eq!(cp.duplicates.len(), 1);
+        assert!(cp.errors.is_empty());
     }
 
     #[test]
     fn test_checkpoint_partial_item_error_does_not_abort_others() {
         let (_dir, db) = test_db();
         let items = vec![
-            json!({"wing": "ok", "room": "r", "content": "good item"}),
-            json!({"wing": "", "room": "r", "content": "bad item"}),
+            CheckpointItem {
+                wing: "ok".into(),
+                room: "r".into(),
+                content: "good item".into(),
+            },
+            CheckpointItem {
+                wing: String::new(),
+                room: "r".into(),
+                content: "bad item".into(),
+            },
         ];
-        let (added, _dups, errs) = db.checkpoint(&items, 0.9, "test", None);
-        assert_eq!(added.len(), 1);
-        assert_eq!(errs.len(), 1);
+        let cp = db.checkpoint(&items, 0.9, "test", None);
+        assert_eq!(cp.added.len(), 1);
+        assert_eq!(cp.errors.len(), 1);
     }
 
     #[test]
@@ -4530,8 +4880,8 @@ mod tests {
         db.add_drawer("w", "r", "src content", Some("/tmp/x.rs"), "test", None)
             .unwrap();
         let result = db.delete_by_source("/tmp/x.rs", true).unwrap();
-        assert_eq!(result["dry_run"], true);
-        assert_eq!(result["match_count"], 1);
+        assert!(result.dry_run);
+        assert_eq!(result.match_count, Some(1));
         assert_eq!(db.get_drawer_count(), 1);
     }
 
@@ -4541,7 +4891,7 @@ mod tests {
         db.add_drawer("w", "r", "src content two", Some("/tmp/y.rs"), "test", None)
             .unwrap();
         let result = db.delete_by_source("/tmp/y.rs", false).unwrap();
-        assert_eq!(result["deleted"], 1);
+        assert_eq!(result.deleted, Some(1));
         assert_eq!(db.get_drawer_count(), 0);
     }
 
@@ -4549,28 +4899,52 @@ mod tests {
     fn test_delete_by_source_no_match() {
         let (_dir, db) = test_db();
         let result = db.delete_by_source("/no/such.rs", false).unwrap();
-        assert_eq!(result["deleted"], 0);
-        assert_eq!(result["success"], true);
+        assert_eq!(result.deleted, Some(0));
+        assert!(result.success);
     }
 
     #[test]
     fn test_sync_dry_run_missing() {
-        let (_dir, db) = test_db();
-        db.add_drawer("w", "r", "gone", Some("/no/such/file.rs"), "test", None)
-            .unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("sibling.rs"), "fn ok() {}").unwrap();
+        let missing = proj.join("gone.rs");
+        let db = Database::open(dir.path().join("palace").to_str().unwrap()).unwrap();
+        db.add_drawer(
+            "w",
+            "r",
+            "gone",
+            Some(missing.to_str().unwrap()),
+            "test",
+            None,
+        )
+        .unwrap();
         let result = db.sync_sources(false, None, None).unwrap();
-        assert_eq!(result["missing"], 1);
-        assert_eq!(result["deleted"], 0);
+        assert_eq!(result.missing, 1);
+        assert_eq!(result.deleted, 0);
         assert_eq!(db.get_drawer_count(), 1);
     }
 
     #[test]
     fn test_sync_apply_deletes_missing() {
-        let (_dir, db) = test_db();
-        db.add_drawer("w", "r", "gone2", Some("/no/such/file2.rs"), "test", None)
-            .unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("sibling.rs"), "fn ok() {}").unwrap();
+        let missing = proj.join("file2.rs");
+        let db = Database::open(dir.path().join("palace").to_str().unwrap()).unwrap();
+        db.add_drawer(
+            "w",
+            "r",
+            "gone2",
+            Some(missing.to_str().unwrap()),
+            "test",
+            None,
+        )
+        .unwrap();
         let result = db.sync_sources(true, None, None).unwrap();
-        assert_eq!(result["deleted"], 1);
+        assert_eq!(result.deleted, 1);
         assert_eq!(db.get_drawer_count(), 0);
     }
 
@@ -4590,8 +4964,8 @@ mod tests {
         )
         .unwrap();
         let result = db.sync_sources(true, None, None).unwrap();
-        assert_eq!(result["kept"], 1);
-        assert_eq!(result["deleted"], 0);
+        assert_eq!(result.kept, 1);
+        assert_eq!(result.deleted, 0);
         assert_eq!(db.get_drawer_count(), 1);
     }
 
@@ -4712,8 +5086,8 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(r["total"], 1);
-        assert_eq!(r["drawers"][0]["id"], "b");
+        assert_eq!(r.total, 1);
+        assert_eq!(r.drawers[0].id, "b");
     }
 
     #[test]
@@ -5016,13 +5390,8 @@ mod tests {
             .unwrap();
         set_expires_sql(&db, &dead, "-1 day");
         let listed = db.list_drawers(Some("w"), Some("r"), 20, 0).unwrap();
-        let ids: Vec<&str> = listed["drawers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|r| r["id"].as_str())
-            .collect();
-        assert_eq!(listed["total"].as_i64().unwrap(), 1);
+        let ids: Vec<&str> = listed.drawers.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(listed.total, 1);
         assert!(!ids.contains(&dead.as_str()));
     }
 
@@ -5036,9 +5405,9 @@ mod tests {
             .unwrap();
         set_expires_sql(&db, &dead, "-1 day");
         let tax = db.get_taxonomy().unwrap();
-        assert_eq!(tax["taxw"]["r"].as_i64().unwrap(), 1);
+        assert_eq!(tax["taxw"]["r"], 1);
         let wings = db.get_wing_counts().unwrap();
-        assert_eq!(wings["taxw"].as_i64().unwrap(), 1);
+        assert_eq!(wings["taxw"], 1);
         assert_eq!(db.get_live_drawer_count(), 1);
         assert_eq!(db.get_drawer_count(), 2);
     }
@@ -5112,14 +5481,9 @@ mod tests {
         let listed = db
             .list_drawers_range(Some("w"), Some("r"), 20, 0, None, None, true)
             .unwrap();
-        assert_eq!(listed["total"].as_i64().unwrap(), 2);
-        let dead_list = listed["drawers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["id"] == dead)
-            .unwrap();
-        assert_eq!(dead_list["expired"], json!(true));
+        assert_eq!(listed.total, 2);
+        let dead_list = listed.drawers.iter().find(|r| r.id == dead).unwrap();
+        assert_eq!(dead_list.expired, Some(true));
     }
 
     #[test]
@@ -5130,10 +5494,10 @@ mod tests {
             .unwrap();
         set_expires_sql(&db, &dead, "-1 day");
         let result = db.purge_expired(true).unwrap();
-        assert_eq!(result["dry_run"], json!(true));
-        assert_eq!(result["match_count"].as_u64().unwrap(), 1);
-        assert!(result["sample"].as_array().unwrap().len() <= 5);
-        assert!(result.get("hint").is_some());
+        assert!(result.dry_run);
+        assert_eq!(result.match_count, Some(1));
+        assert!(result.sample.as_ref().unwrap().len() <= 5);
+        assert!(result.hint.is_some());
         let still: i64 = db
             .conn
             .query_row(
@@ -5156,8 +5520,8 @@ mod tests {
             .unwrap();
         set_expires_sql(&db, &dead, "-1 day");
         let result = db.purge_expired(false).unwrap();
-        assert_eq!(result["dry_run"], json!(false));
-        assert_eq!(result["purged"].as_u64().unwrap(), 1);
+        assert!(!result.dry_run);
+        assert_eq!(result.purged, Some(1));
         let dead_n: i64 = db
             .conn
             .query_row(
@@ -5184,8 +5548,8 @@ mod tests {
         db.add_drawer("w", "r", "still live", None, "test", None)
             .unwrap();
         let result = db.purge_expired(false).unwrap();
-        assert_eq!(result["success"], json!(true));
-        assert_eq!(result["purged"].as_u64().unwrap(), 0);
+        assert!(result.success);
+        assert_eq!(result.purged, Some(0));
     }
 
     fn set_filed(db: &Database, id: &str, ts: &str) {
@@ -5447,5 +5811,342 @@ mod tests {
             .collect();
         assert_eq!(ids_on, ids_off);
         assert_eq!(ranks_on, ranks_off);
+    }
+
+    // ── Phase 30 TDD tests ─────────────────────────────────────────────────────
+
+    #[test]
+    fn sort_mode_enum_exhaustive() {
+        assert_eq!(SortMode::default(), SortMode::Relevance);
+        assert_eq!(SortMode::parse("relevance"), SortMode::Relevance);
+        assert_eq!(SortMode::parse("recency"), SortMode::Recency);
+        assert_eq!(SortMode::parse("hybrid"), SortMode::Hybrid);
+        assert_eq!(SortMode::parse("RECENCY"), SortMode::Recency);
+        assert_eq!(SortMode::parse("unknown"), SortMode::Relevance);
+
+        // Exhaustive match without wildcard
+        for mode in [SortMode::Relevance, SortMode::Recency, SortMode::Hybrid] {
+            let label = match mode {
+                SortMode::Relevance => "relevance",
+                SortMode::Recency => "recency",
+                SortMode::Hybrid => "hybrid",
+            };
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(json, format!("\"{label}\""));
+            let parsed: SortMode = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, mode);
+        }
+    }
+
+    #[test]
+    fn search_no_default_max_distance_cutoff() {
+        let (_dir, db) = test_db();
+        let id = db
+            .add_drawer("w", "r", "quantum entanglement notes", None, "test", None)
+            .unwrap();
+
+        // Default SearchQuery has max_distance: None (no default cutoff per v3.12 #2792)
+        let q = SearchQuery {
+            query: "quantum",
+            limit: 10,
+            ..Default::default()
+        };
+        assert!(q.max_distance.is_none());
+        let resp = db.search_typed(&q, None).unwrap();
+        assert_eq!(resp.results.len(), 1);
+        assert_eq!(resp.results[0].id, id);
+
+        // Verify distance > 1.5 is NOT dropped when max_distance is None,
+        // and IS dropped when max_distance is Some(1.5).
+        let make_far_hit = || RawHit {
+            id: id.clone(),
+            wing: "w".to_string(),
+            room: "r".to_string(),
+            content: "quantum entanglement notes".to_string(),
+            filed_at: "2026-01-01 00:00:00".to_string(),
+            source_file: None,
+            score: 1.9,
+            expired: false,
+        };
+        let mut hits_none = vec![make_far_hit()];
+        retain_by_max_distance(&mut hits_none, q.max_distance);
+        assert_eq!(hits_none.len(), 1, "None must disable max_distance cutoff");
+
+        let mut hits_cutoff = vec![make_far_hit()];
+        retain_by_max_distance(&mut hits_cutoff, Some(1.5));
+        assert!(hits_cutoff.is_empty(), "Some(1.5) must filter distance 1.9");
+    }
+
+    #[test]
+    fn search_expired_annotated_without_n_plus_1() {
+        let (_dir, db) = test_db();
+        let live_id = db
+            .add_drawer("w", "r", "expirycheck live memo", None, "test", None)
+            .unwrap();
+        let dead_id = db
+            .add_drawer("w", "r", "expirycheck expired memo", None, "test", None)
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE drawers SET expires_at = datetime('now', '-1 day') WHERE id = ?1",
+                params![dead_id],
+            )
+            .unwrap();
+
+        // Default excludes expired
+        let resp_live = db
+            .search_typed(
+                &SearchQuery {
+                    query: "expirycheck",
+                    limit: 10,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(resp_live.results.len(), 1);
+        assert_eq!(resp_live.results[0].id, live_id);
+        assert_eq!(resp_live.results[0].expired, None);
+
+        // include_expired: true annotates expired in SQL without N+1
+        let resp_all = db
+            .search_typed(
+                &SearchQuery {
+                    query: "expirycheck",
+                    limit: 10,
+                    include_expired: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(resp_all.results.len(), 2);
+        let dead_hit = resp_all.results.iter().find(|h| h.id == dead_id).unwrap();
+        let live_hit = resp_all.results.iter().find(|h| h.id == live_id).unwrap();
+        assert_eq!(dead_hit.expired, Some(true));
+        assert_eq!(live_hit.expired, None);
+
+        // Also works in recency mode
+        let resp_rec = db
+            .search_typed(
+                &SearchQuery {
+                    query: "expirycheck",
+                    limit: 10,
+                    sort_by: SortMode::Recency,
+                    include_expired: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let dead_rec = resp_rec.results.iter().find(|h| h.id == dead_id).unwrap();
+        assert_eq!(dead_rec.expired, Some(true));
+    }
+
+    #[test]
+    fn drawers_filed_at_index_exists() {
+        let (_dir, db) = test_db();
+        let exists: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_drawers_filed_at'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 1, "idx_drawers_filed_at index must exist");
+    }
+
+    #[test]
+    fn update_drawer_stamps_last_modified() {
+        let (_dir, db) = test_db();
+        let id = db
+            .add_drawer("w", "r", "initial content", None, "test", None)
+            .unwrap();
+        // Set old timestamp on last_modified to verify update_drawer stamps CURRENT_TIMESTAMP
+        db.conn
+            .execute(
+                "UPDATE drawers SET last_modified = '2020-01-01 00:00:00' WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+        db.update_drawer(&id, "updated content", None, None, None)
+            .unwrap();
+        let lm: String = db
+            .conn
+            .query_row(
+                "SELECT last_modified FROM drawers WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_ne!(
+            lm, "2020-01-01 00:00:00",
+            "last_modified should be stamped on update_drawer"
+        );
+
+        // Also check upsert_drawer stamps last_modified
+        db.upsert_drawer(
+            "upserted_1",
+            "w",
+            "r",
+            "v1",
+            None,
+            "test",
+            Some("2020-01-01 00:00:00"),
+            None,
+        )
+        .unwrap();
+        let lm2: String = db
+            .conn
+            .query_row(
+                "SELECT last_modified FROM drawers WHERE id = 'upserted_1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!lm2.is_empty());
+        assert_ne!(
+            lm2, "2020-01-01 00:00:00",
+            "last_modified should be stamped on upsert_drawer"
+        );
+
+        // Also verify PalaceError::DrawerNotFound downcast on missing drawer
+        let err = db
+            .update_drawer("no_such_id", "x", None, None, None)
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<PalaceError>(),
+            Some(PalaceError::DrawerNotFound(_))
+        ));
+        assert!(err.to_string().contains("DrawerNotFound"));
+
+        let del_err = db.delete_drawer("no_such_id").unwrap_err();
+        assert!(matches!(
+            del_err.downcast_ref::<PalaceError>(),
+            Some(PalaceError::DrawerNotFound(_))
+        ));
+        assert!(del_err.to_string().contains("DrawerNotFound"));
+    }
+
+    #[test]
+    fn palace_meta_records_and_checks_embedder() {
+        let (_dir, db) = test_db();
+        // First call records embedder
+        db.check_or_record_embedder("all-MiniLM-L6-v2", 384)
+            .unwrap();
+        // Same model + dims succeeds
+        db.check_or_record_embedder("all-MiniLM-L6-v2", 384)
+            .unwrap();
+        // Different model fails with PalaceError::EmbedderMismatch
+        let err = db
+            .check_or_record_embedder("bge-small-en-v1.5", 384)
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<PalaceError>(),
+            Some(PalaceError::EmbedderMismatch { .. })
+        ));
+        // Different dims fails with PalaceError::EmbedderMismatch
+        let err2 = db
+            .check_or_record_embedder("all-MiniLM-L6-v2", 768)
+            .unwrap_err();
+        assert!(matches!(
+            err2.downcast_ref::<PalaceError>(),
+            Some(PalaceError::EmbedderMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn sync_corroborates_directory_before_pruning() {
+        let dir = TempDir::new().unwrap();
+        let db = Database::open(dir.path().join("palace").to_str().unwrap()).unwrap();
+
+        // Corroborated directory: exists and has a readable sibling file
+        let corroborated_dir = dir.path().join("project");
+        std::fs::create_dir_all(&corroborated_dir).unwrap();
+        std::fs::write(corroborated_dir.join("sibling.rs"), "fn ok() {}").unwrap();
+        let gone_corroborated = corroborated_dir.join("deleted.rs");
+
+        // Uncorroborated path: parent dir does not exist (simulating unmounted volume)
+        let gone_unmounted = dir.path().join("unmounted_vol").join("secret.rs");
+
+        // Uncorroborated empty directory: parent exists but has no readable regular file
+        let empty_dir = dir.path().join("empty_dir");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let gone_empty = empty_dir.join("missing.rs");
+
+        let id_corr = db
+            .add_drawer(
+                "w",
+                "r",
+                "corroborated gone",
+                Some(gone_corroborated.to_str().unwrap()),
+                "t",
+                None,
+            )
+            .unwrap();
+        let id_unmounted = db
+            .add_drawer(
+                "w",
+                "r",
+                "unmounted gone",
+                Some(gone_unmounted.to_str().unwrap()),
+                "t",
+                None,
+            )
+            .unwrap();
+        let id_empty = db
+            .add_drawer(
+                "w",
+                "r",
+                "empty dir gone",
+                Some(gone_empty.to_str().unwrap()),
+                "t",
+                None,
+            )
+            .unwrap();
+
+        let res = db.sync_sources(true, None, None).unwrap();
+        assert_eq!(
+            res.deleted, 1,
+            "only corroborated missing file should be pruned"
+        );
+        assert_eq!(res.missing, 1);
+        assert_eq!(
+            res.unresolved.len(),
+            2,
+            "unmounted + empty dir files must be unresolved"
+        );
+
+        // Corroborated drawer was deleted; uncorroborated drawers were preserved
+        assert!(db.get_drawer(&id_corr).is_err());
+        assert!(db.get_drawer(&id_unmounted).is_ok());
+        assert!(db.get_drawer(&id_empty).is_ok());
+    }
+
+    #[test]
+    fn audit_log_in_sqlite_respects_palace_dir() {
+        let (_d1, db1) = test_db();
+        let (_d2, db2) = test_db();
+
+        db1.log_audit(
+            "add_drawer",
+            &json!({"wing": "w1", "content": "top secret"}),
+        );
+        db1.log_audit("delete_drawer", &json!({"drawer_id": "d1"}));
+
+        let entries1 = db1.read_audit_log(10);
+        assert_eq!(entries1.len(), 2);
+        // Newest first
+        assert_eq!(entries1[0].operation, "delete_drawer");
+        assert_eq!(entries1[1].operation, "add_drawer");
+        assert!(entries1[1].params["content"]
+            .as_str()
+            .unwrap()
+            .contains("REDACTED"));
+
+        // Isolated per palace DB — db2 sees none of db1's audit entries
+        let entries2 = db2.read_audit_log(10);
+        assert!(entries2.is_empty());
     }
 }

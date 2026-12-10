@@ -4,8 +4,8 @@
 `ROADMAP.md` is a historical archive of Phases 1–14 (done). Do not start
 new work from ROADMAP.md.
 
-Last reconciled against Python MemPalace **v3.7.1** (2026-08-14) and this
-repo’s tree on **2026-08-21**.
+Last reconciled against Python MemPalace **v3.12.0** (2026-11-12, plus HEAD 2026-12-10) and this
+repo’s tree on **2026-12-10**.
 
 Competitive analysis vs. Supermemory lives in
 [`docs/SUPERMEMORY_COMPARISON.md`](docs/SUPERMEMORY_COMPARISON.md); it is
@@ -23,12 +23,12 @@ Progress log, and git status — not chat history.
 | Field | Value |
 |-------|-------|
 | Status | `done` |
-| Active phase | *(none — 15–28 complete)* |
+| Active phase | *(none — Phases 15–33 complete)* |
 | Active task | *(done)* |
-| Last completed task | 28.5 (CLI help / unknown-arg fail-fast) |
-| WIP notes | Phase 28 (per-operation writer locking) complete: `Database::open` no longer holds the flock; MCP server locks per mutating call (`MUTATING_TOOLS`, 22 tools); CLI writers take it explicitly; PalaceLocked message now guides users. CLI and resident server can coexist. Phase 28.5: `main` now dispatches through a pure `parse_command() -> Cli`; `-h/--help/-help/help` and `-V/--version` exit 0, unknown subcommand/flag exits 2 with usage on stderr, and only *no* subcommand starts stdio. |
-| Files currently dirty | — |
-| Last verification | 293 tests + 3 CLI integration (296) · fmt/clippy clean (2026-11-02) |
+| Last completed task | Phase 33 (33A dead-shim purge, 33B `audit` + Markdown `export`, 33.2 `deny`-lint promotion) |
+| WIP notes | Phases 29–33 complete: AI linting rules (`clippy.toml` + `[lints.clippy]` hard-denying `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `match_bool`, `wildcard_enum_match_arm`, `cognitive_complexity<=12`, `too_many_lines<=60`, `too_many_arguments<=5`, `type_complexity<=100`), upstream Python v3.8–v3.12 features adopted (`readOnlyHint`, drop default `max_distance`, `idx_drawers_filed_at`, `last_modified`, `palace_meta` embedder guard, safe `sync` corroboration, SQLite `audit_log`, `--light` 4-tool MCP mode, strict JSON-RPC errors, `kg_timeline` pagination, closed-interval `add_triple` dedup, Codex `response_item`, worktree collapse, `.git/info/exclude`, `audit [--json]`, Markdown `export <dir>`). Domain enums: 1 → 10; typed structs: 20 → 112; strict clippy warnings: 295 → 0. |
+| Files currently dirty | `AGENTS.md`, `Cargo.toml`, `PLAN.md`, `clippy.toml`, `src/*`, `tests/cli.rs` |
+| Last verification | `cargo fmt -- --check` clean · `cargo clippy --release --bins -- -D warnings` 0 warnings/0 errors · `cargo test --release` 326 passed (2026-12-10) |
 | Blockers | none |
 
 **Status values:** `not_started` · `in_progress` · `blocked` · `phase_complete` · `done`
@@ -1404,3 +1404,120 @@ Format:
 - suite: `cargo test --release` → 293 unit + 3 integration = 296 passed; `cargo fmt -- --check` and `cargo clippy --release -- -D warnings` clean
 - no ranking / schema / tool changes → no benchmark re-run required
 - redeployed: `make install` → `/Users/vds/bin/mempalace-mcp` v3.1.0; restart hosted MCP clients to pick up the new exec
+
+
+---
+
+## Phases 29–33 — Upstream v3.8–v3.12 Sync & Ruthless Simplification (2026-12-10)
+
+**Goals:**
+1. Adopt high-value upstream Python v3.8–v3.12 capabilities that fit our single-binary SQLite+ONNX architecture (`readOnlyHint`, drop default `max_distance`, safe `sync` corroboration, `filed_at` index, `last_modified`, `palace_meta` embedder identity, `--light` 4-tool MCP mode, strict JSON-RPC errors, `kg_timeline` pagination, Codex `response_item` + worktree collapse, `.git/info/exclude`, `audit`, Markdown `export`).
+2. Cut production LOC and branch count by **2–3×** (baseline: 7,320 prod LOC, 407 `if`/`match`, 1 `enum`, 276 `Value`/`json!` sites, 295 strict clippy warnings).
+3. Enforce strict typing, discriminated unions, and `clippy.toml` complexity budgets (`cognitive_complexity <= 12`, `too_many_lines <= 60`, `too_many_arguments <= 5`, zero `expect`/`unwrap` in prod).
+
+### Phase 29 — Foundation Types, Error Taxonomy & Leaf-Module Cuts *(Parallel Tracks)*
+
+Disjoint file ownership allows Tracks 29A, 29B, and 29C to run concurrently:
+
+- [x] **29A — Validated Newtypes & Table-Driven Date Parser (`src/validate.rs`)**
+  - *TDD tests first:* `palace_name_newtype_rejects_invalid`, `iso_date_newtype_table_ranges`, `drawer_id_newtype_nonempty`.
+  - Introduce `PalaceName`, `IsoDate`, `DrawerId` newtypes (`TryFrom<String>`, `Display`, `AsRef<str>`, `Serialize`/`Deserialize`) while keeping existing helper wrappers backward-compatible during migration.
+  - Replace 6 copy-pasted `if parts.len() >= N` blocks in `sanitize_iso_date` with a table-driven range loop. Target: <100 prod LOC, 0 clippy warnings in `src/validate.rs`.
+- [x] **29B — Panickless CLI Entrypoint & `--light` Flag (`src/main.rs`)**
+  - *TDD tests first:* `parse_command_serve_light_flag`, `main_returns_nonzero_without_panicking_on_bad_palace`.
+  - Refactor `main()` to `fn main() -> ExitCode` calling `fn run() -> Result<()>`; eliminate all 21 `.expect()` calls and keep every function ≤60 lines.
+  - Add `Cli::Serve { light: bool }` (parsing `--light` alongside default stdio mode). Target: 0 clippy warnings in `src/main.rs`.
+- [x] **29C — Strictly Typed Knowledge Graph + Upstream KG Upgrades (`src/knowledge_graph.rs`)**
+  - *TDD tests first:* `direction_enum_parses_and_queries`, `kg_timeline_paginates_limit_offset`, `kg_add_triple_dedupes_identical_closed_interval`.
+  - Introduce `struct Triple` (`#[derive(Serialize)]`, `skip_serializing_if = "Option::is_none"`), `enum Direction { Outgoing, Incoming, Both }`, `struct KgStats`, `struct KgQueryResult`, `struct KgTimelineResult`.
+  - Eliminate `TripleRow` 8-tuple, `triple_to_json`, and 3× duplicated SQL in `query_entity`.
+  - Adopt upstream v3.10 #2406 (`get_timeline_paged(entity, limit, offset)`) and v3.12 #2605 (dedupe identical closed-interval `add_triple` replays). Target: <260 prod LOC, 0 clippy warnings in `src/knowledge_graph.rs`.
+
+### Phase 30 — Typed Database Domain, Unified Search Pipeline & Schema Upgrades (`src/db.rs`, `src/wal.rs`, `src/profile.rs`, `src/hallways.rs`)
+
+- [x] **30.1 — Typed `PalaceError`, `SearchQuery`, `SortMode` & Unified Search Pipeline (`src/db.rs`)**
+  - *TDD tests first:* `sort_mode_enum_exhaustive`, `search_no_default_max_distance_cutoff`, `search_expired_annotated_without_n_plus_1`.
+  - Replace 12-arg `search_filtered` + 4 duplicated search functions (`fts_search`, `fts_search_raw`, `search_recent`, `search_hybrid`) with `struct SearchQuery`, `enum SortMode { Relevance, Recency, Hybrid }`, `struct SearchHit`, `struct SearchResponse`.
+  - Drop default `max_distance` cutoff (`Option<f64>`, upstream v3.12 #2792).
+  - Replace raw tuples (`FtsResultRow`, `VecResultRow`, `DrawerMeta`, `HitMeta`) with typed structs.
+- [x] **30.2 — Upstream v3.8–v3.12 Storage & Durability Upgrades (`src/db.rs`, `src/wal.rs`)**
+  - *TDD tests first:* `drawers_filed_at_index_exists`, `update_drawer_stamps_last_modified`, `palace_meta_records_and_checks_embedder`, `sync_corroborates_directory_before_pruning`, `audit_log_in_sqlite_respects_palace_dir`.
+  - Add `idx_drawers_filed_at` (v3.12 #2852), `last_modified` column on `drawers` (v3.10 #2147), `palace_meta` embedder identity guard (v3.11 #2694), safe `sync_sources` directory corroboration + `unresolved` bucket (v3.8 #2320).
+  - Move WAL audit log into SQLite `audit_log` table (replacing the hardcoded-path `LazyLock` JSONL file in `src/wal.rs`).
+- [x] **30.3 — Typed `profile.rs` & `hallways.rs`**
+  - *TDD tests first:* existing profile/hallway tests stay green with typed structs (`ProfileResult`, `ContextResult`, `Hallway`).
+  - Zero `serde_json::Value` in `src/profile.rs` and `src/hallways.rs`; 0 clippy warnings.
+
+### Phase 31 — Discriminated-Union MCP Dispatch & Upstream MCP Upgrades (`src/mcp.rs`)
+
+- [x] **31.1 — `ToolCall` Discriminated Union & Single-Source Registry**
+  - *TDD tests first:* `tool_call_deserializes_all_49_tools`, `tool_call_is_mutating_matches_annotations`, `tool_call_memory_action_enum`.
+  - Replace 976-line `execute_tool` `match` + `MUTATING_TOOLS` + `get_str`/`get_i64`/`get_bool`/`get_f64` with `#[derive(Deserialize)] #[serde(tag = "name", content = "arguments")] enum ToolCall { ... }`.
+  - Exhaustive `ToolCall::is_mutating(&self) -> bool` and typed `PalaceError` mapping (delete string-matched `DrawerNotFound`).
+- [x] **31.2 — Upstream MCP Features: `readOnlyHint`, `--light` 4-Tool Mode, Strict JSON-RPC Errors**
+  - *TDD tests first:* `tools_list_emits_readonly_hint`, `light_mode_exposes_four_tools_and_blocks_others`, `malformed_jsonrpc_with_id_returns_error_envelope`.
+  - Emit `annotations: { "readOnlyHint": !is_mutating }` in `tools/list` (v3.11 #2610).
+  - Wire `--light` mode serving `mempalace_memory`, `mempalace_recall`, `mempalace_context`, `mempalace_status` (v3.10 #2412).
+  - Always return `-32601` / `-32602` / `-32603` when `id` is present on malformed envelopes (v3.10 #2232).
+
+### Phase 32 — Session Importer & Indexer Simplification + Upstream Ingestion Fixes *(Parallel Tracks)*
+
+- [x] **32A — Typed Session Importer & Upstream Codex/Worktree Fixes (`src/import_sessions.rs`)**
+  - *TDD tests first:* `codex_response_item_messages_parsed`, `worktree_path_collapses_to_parent_wing`, `session_source_enum_routing`.
+  - Introduce `enum SessionSource { Auto, OpenCode, Codex, Grok, Zcode }` + typed Serde structs for Codex/Grok JSONL records.
+  - Adopt upstream v3.12 #2947 (Codex `response_item` messages) and #2586 (collapse `<project>/.worktrees/<wt>` / `.claude/worktrees/<wt>` into parent wing). Cut prod LOC ~958 → ~400, 0 clippy warnings.
+- [x] **32B — Indexer Simplification & Worktree/Git Exclude Fixes (`src/indexer.rs`)**
+  - *TDD tests first:* `indexer_honors_git_info_exclude`, `indexer_skips_dot_worktrees_and_claude_worktrees`.
+  - Adopt upstream v3.12 #2794 and break `index_directory_with` into focused ≤60-line helpers. 0 clippy warnings.
+
+### Phase 33 — Audit, Markdown Export, Lint Promotion & Final Verification
+
+- [x] **33.1 — Read-Only `mempalace audit [--json]` & Markdown `mempalace export <dir>`**
+  - *TDD tests first:* `audit_scores_palace_layers_and_json`, `export_markdown_writes_wing_room_files`.
+  - Pure SQL read-only audit (v3.11 #2576) + Markdown directory export (v3.12 #2779).
+- [x] **33.2 — Promote Burn-Down Lints to `deny` & Final Gate**
+  - Promote `expect_used`, `cognitive_complexity`, `too_many_lines`, `too_many_arguments`, `type_complexity`, and `wildcard_enum_match_arm` to `"deny"` in `Cargo.toml`.
+  - Gate: `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --release` all green; record final LOC/branch metrics in Progress log.
+
+### 2026-12-10 — AI linting guardrails & Phases 29–33 plan
+
+- Added `clippy.toml` (cognitive-complexity=12, too-many-lines=60, too-many-arguments=5, type-complexity=100, allow-unwrap/expect-in-tests=true).
+- Added `[lints.rust]` and `[lints.clippy]` in `Cargo.toml`: hard-denying `unwrap_used`, `panic`, `todo`, `unimplemented`, `match_bool`, `complexity`; tracking 295 burn-down warnings (`pedantic`, `expect_used`, `cognitive_complexity`, `too_many_lines`, `too_many_arguments`, `type_complexity`, `wildcard_enum_match_arm`).
+- Updated `AGENTS.md` with strict typing, discriminated union, and complexity guardrails.
+- Authored TDD-style Phases 29–33 in `PLAN.md` combining upstream Python v3.8–v3.12 wins with 2–3× LOC/branch reduction.
+- Baseline verified: `cargo test --release` → 296 passed (293 unit + 3 CLI); `cargo clippy --bins` → 0 errors, 295 warnings.
+
+### 2026-12-10 — phase 29 — foundation types, panickless CLI & typed KG (parallel 29A/29B/29C)
+
+- 29A (`src/validate.rs`): added `PalaceName`, `IsoDate`, `DrawerId` newtypes (`TryFrom`/`Serialize`/`Deserialize`), table-driven ISO date range loop; 0 clippy warnings; +3 TDD tests (30 passing).
+- 29B (`src/main.rs`, `tests/cli.rs`): `fn main() -> ExitCode` + `run() -> Result<()>`, eliminated all 21 `.expect()` calls, split into ≤60-line helpers, added `Cli::Serve { light: bool }` (`--light` flag); 0 clippy warnings; +2 TDD tests.
+- 29C (`src/knowledge_graph.rs`): added `Direction` enum, `Triple`, `KgQueryResult`, `KgTimelineResult`, `KgStats`; deleted `TripleRow` 8-tuple, `triple_to_json`, and 3× duplicated SQL; added `get_timeline_paged` (v3.10 #2406) and closed-interval `add_triple` dedup (v3.12 #2605); 0 clippy warnings; +3 TDD tests (26 passing).
+- Full suite: `cargo test --release` → **304 passed** (300 unit + 4 CLI); `cargo fmt -- --check` clean; clippy burn-down warnings **295 → 253**.
+
+### 2026-12-10 — phases 30 & 32 — typed DB/search/schema + typed session importer & indexer (parallel)
+
+- Phase 30 (`src/db.rs`, `src/wal.rs`, `src/profile.rs`, `src/hallways.rs`): added `PalaceError`, `SortMode`, `SearchQuery` (no default `max_distance` cutoff per v3.12 #2792), `SearchHit`/`SearchResponse`, unified `search_typed` pipeline + `RawHit` eliminating N+1 expiry queries, `idx_drawers_filed_at` (v3.12 #2852), `last_modified` (v3.10 #2147), `palace_meta` embedder guard (v3.11 #2694), safe `sync_sources` directory corroboration + `unresolved` (v3.8 #2320), SQLite `audit_log`, typed `profile`/`hallways` structs; clippy warnings 130 → 0; +8 TDD tests.
+- Track 32A (`src/import_sessions.rs`): `SessionSource` enum, typed Codex/Grok JSONL structs, Codex `response_item` support (v3.12 #2947), git worktree path collapse (v3.12 #2586); clippy warnings 40 → 0; +3 TDD tests.
+- Track 32B (`src/indexer.rs`): `.git/info/exclude` + `.worktrees`/`.claude/worktrees` skipping (v3.12 #2794), split into ≤60L helpers; clippy warnings 24 → 0; +2 TDD tests.
+- Full suite: `cargo test --release` → **317 passed** (313 unit + 4 CLI); clippy burn-down warnings **253 → 59**.
+
+### 2026-12-10 — phase 31 — discriminated-union MCP dispatch + leaf lint cleanup
+
+- Phase 31 (`src/mcp.rs`, `src/main.rs`): replaced 976-line `execute_tool` `match`, `MUTATING_TOOLS` slice, and `get_str`/`get_i64`/`get_bool`/`get_f64` with `ToolKind`/`ToolCall` discriminated union + `MemoryAction` enum + `PalaceError` downcast; wired `search_typed` (no default `max_distance` cutoff), `kg.get_timeline_paged`, SQLite `log_audit`/`read_audit_log`, `annotations.readOnlyHint` (v3.11 #2610), `--light` 4-tool mode (v3.10 #2412), and strict JSON-RPC error envelopes (v3.10 #2232); clippy warnings 43 → 0; +7 TDD tests.
+- Leaf cleanup (`src/embed.rs`, `src/import_palace.rs`, `src/lock.rs`, `src/log.rs`): clippy warnings 16 → 0 (14/14 source files at 0 clippy warnings).
+- Full suite: `cargo test --release` → **324 passed** (320 unit + 4 CLI); `cargo fmt -- --check` clean.
+
+### 2026-12-10 — phase 33 — dead-shim purge, audit/export & deny-lint promotion
+
+- Track 33A (`src/hallways.rs`, `src/knowledge_graph.rs`, `src/profile.rs`, `src/wal.rs`): purged 11 dead legacy `Value` shims and the hardcoded-path `WalLogger` JSONL singleton (-176 LOC; `knowledge_graph.rs` prod LOC 445 → 216, `wal.rs` prod LOC 171 → 67).
+- Track 33B (`src/audit_export.rs`, `src/main.rs`): added read-only `mempalace audit [--json]` (v3.11 #2576) and Markdown `mempalace export <dir>` (v3.12 #2779) with path-traversal sanitization; +3 TDD tests.
+- Phase 33.2 (`Cargo.toml`): promoted `expect_used`, `cognitive_complexity`, `too_many_lines`, `too_many_arguments`, `type_complexity`, and `wildcard_enum_match_arm` from `"warn"` to `"deny"`.
+- Final gate: `cargo fmt -- --check` clean; `cargo clippy --release --bins -- -D warnings` → **0 warnings, 0 errors** (down from 295); `cargo test --release` → **326 passed** (322 unit + 4 CLI).
+- Metrics delta: domain enums **1 → 10**; typed structs **20 → 112**; max function size **860L → ≤60L**; prod `expect()`/`unwrap()` **21 → 0**.
+- Phases 29–33 complete; PLAN status → `done`.
+
+### 2026-12-10 — follow-up strict-typing pass, docs & install
+
+- Retired all remaining production `serde_json::Value` returns in `src/db.rs` (0 `json!` in prod; only `AuditEntry.params` keeps `Value`), removed `serde_json` from `src/profile.rs` and `src/main.rs`, and removed the `#[cfg(test)]` `kg.add_triple` shim in `src/knowledge_graph.rs`.
+- Updated `README.md` for `--light` mode, `readOnlyHint`, `audit [--json]`, Markdown `export <dir>`, Codex `response_item` + worktree collapse, `.git/info/exclude`, SQLite `audit_log`, and updated module layout; installed release binary to `/Users/vds/bin/mempalace-mcp` via `make install`.
+- Verification: `cargo fmt -- --check` clean; `cargo clippy --release --bins -- -D warnings` 0 warnings/0 errors; `cargo test --release` 326 passed (322 unit + 4 CLI).

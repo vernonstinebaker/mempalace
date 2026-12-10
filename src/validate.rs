@@ -1,92 +1,179 @@
-// Input validation helpers. Reject malformed input at the boundary before
-// it reaches SQLite and silently produces empty result sets.
+// Input validation helpers and boundary newtypes. Reject malformed input at
+// the boundary before it reaches SQLite and silently produces empty results.
 
-/// Validate ISO-ish date strings. Accepts: YYYY, YYYY-MM, YYYY-MM-DD,
-/// YYYY-MM-DD HH:MM:SS, empty string, None.
-/// Rejects natural-language dates ("yesterday", "March 2026") and garbage.
-#[allow(clippy::needless_lifetimes)]
-pub fn sanitize_iso_date<'a>(val: Option<&'a str>) -> anyhow::Result<Option<&'a str>> {
-    let s = match val {
-        None | Some("") => return Ok(None),
-        Some(s) => s.trim(),
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+struct DateField {
+    label: &'static str,
+    min: u32,
+    max: u32,
+}
+
+const ISO_DATE_FIELDS: &[DateField] = &[
+    DateField {
+        label: "year",
+        min: 1970,
+        max: 2099,
+    },
+    DateField {
+        label: "month",
+        min: 1,
+        max: 12,
+    },
+    DateField {
+        label: "day",
+        min: 1,
+        max: 31,
+    },
+    DateField {
+        label: "hour",
+        min: 0,
+        max: 23,
+    },
+    DateField {
+        label: "minute",
+        min: 0,
+        max: 59,
+    },
+    DateField {
+        label: "second",
+        min: 0,
+        max: 59,
+    },
+];
+
+/// Validated non-empty wing/room/agent name (<= 256 bytes, no NUL/control chars).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct PalaceName(String);
+
+/// Validated ISO-ish date string (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`, or `YYYY-MM-DD[T ]HH:MM:SS`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct IsoDate(String);
+
+/// Validated non-empty trimmed drawer ID (no NUL or control characters).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct DrawerId(String);
+
+macro_rules! impl_validated_newtype {
+    ($ty:ident, $validate:expr) => {
+        impl AsRef<str> for $ty {
+            fn as_ref(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl fmt::Display for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl From<$ty> for String {
+            fn from(value: $ty) -> Self {
+                value.0
+            }
+        }
+
+        impl TryFrom<&str> for $ty {
+            type Error = anyhow::Error;
+
+            fn try_from(value: &str) -> Result<Self, Self::Error> {
+                let valid = ($validate)(value)?;
+                Ok(Self(valid.to_owned()))
+            }
+        }
+
+        impl TryFrom<String> for $ty {
+            type Error = anyhow::Error;
+
+            fn try_from(value: String) -> Result<Self, Self::Error> {
+                let valid = ($validate)(value.as_str())?;
+                if valid.len() == value.len() {
+                    Ok(Self(value))
+                } else {
+                    Ok(Self(valid.to_owned()))
+                }
+            }
+        }
     };
-    if s.is_empty() {
-        return Ok(None);
-    }
+}
 
-    if s.len() < 4 || !s[..4].chars().all(|c| c.is_ascii_digit()) {
+impl_validated_newtype!(PalaceName, |s| sanitize_name_required(s, "name"));
+impl_validated_newtype!(IsoDate, validate_iso_date_str);
+impl_validated_newtype!(DrawerId, validate_drawer_id_str);
+
+fn validate_iso_date_str(val: &str) -> anyhow::Result<&str> {
+    let s = val.trim();
+    if s.as_bytes()
+        .get(..4)
+        .is_none_or(|b| !b.iter().all(u8::is_ascii_digit))
+    {
         return Err(anyhow::anyhow!(
             "Invalid date: '{s}' — expected ISO (YYYY, YYYY-MM, YYYY-MM-DD, YYYY-MM-DD HH:MM:SS)"
         ));
     }
 
-    let parts: Vec<&str> = s.split(&[' ', '-', ':', 'T'][..]).collect();
-    if parts.is_empty() {
-        return Err(anyhow::anyhow!("Invalid date: '{s}'"));
-    }
-
-    let year: i32 = parts[0]
-        .parse()
-        .map_err(|_| anyhow::anyhow!("Invalid year in date: '{s}'"))?;
-    if !(1970..=2099).contains(&year) {
-        return Err(anyhow::anyhow!("Year out of range (1970–2099): '{s}'"));
-    }
-
-    if parts.len() >= 2 {
-        let month: u32 = parts[1]
-            .parse()
-            .map_err(|_| anyhow::anyhow!("Invalid month in date: '{s}'"))?;
-        if !(1..=12).contains(&month) {
-            return Err(anyhow::anyhow!("Month out of range (1–12): '{s}'"));
-        }
-    }
-
-    if parts.len() >= 3 {
-        let day: u32 = parts[2]
-            .parse()
-            .map_err(|_| anyhow::anyhow!("Invalid day in date: '{s}'"))?;
-        if !(1..=31).contains(&day) {
-            return Err(anyhow::anyhow!("Day out of range (1–31): '{s}'"));
-        }
-    }
-
-    if parts.len() >= 4 {
-        let hour: u32 = parts[3]
-            .parse()
-            .map_err(|_| anyhow::anyhow!("Invalid hour in date: '{s}'"))?;
-        if hour > 23 {
-            return Err(anyhow::anyhow!("Hour out of range (0–23): '{s}'"));
-        }
-    }
-
-    if parts.len() >= 5 {
-        let min: u32 = parts[4]
-            .parse()
-            .map_err(|_| anyhow::anyhow!("Invalid minute in date: '{s}'"))?;
-        if min > 59 {
-            return Err(anyhow::anyhow!("Minute out of range (0–59): '{s}'"));
-        }
-    }
-
-    if parts.len() >= 6 {
-        let sec: u32 = parts[5]
-            .parse()
-            .map_err(|_| anyhow::anyhow!("Invalid second in date: '{s}'"))?;
-        if sec > 59 {
-            return Err(anyhow::anyhow!("Second out of range (0–59): '{s}'"));
-        }
-    }
-
-    if parts.len() > 6 {
+    let parts: Vec<&str> = s.split([' ', '-', ':', 'T']).collect();
+    if parts.len() > ISO_DATE_FIELDS.len() {
         return Err(anyhow::anyhow!("Too many date components in: '{s}'"));
     }
 
-    Ok(Some(s))
+    for (part, field) in parts.iter().zip(ISO_DATE_FIELDS) {
+        let value: u32 = part
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Invalid {} in date: '{s}'", field.label))?;
+        if !(field.min..=field.max).contains(&value) {
+            return Err(anyhow::anyhow!(
+                "{} out of range ({}–{}): '{s}'",
+                field.label,
+                field.min,
+                field.max
+            ));
+        }
+    }
+
+    Ok(s)
+}
+
+fn validate_drawer_id_str(val: &str) -> anyhow::Result<&str> {
+    let s = val.trim();
+    if s.is_empty() {
+        return Err(anyhow::anyhow!("drawer_id must not be empty"));
+    }
+    if s.contains('\0') {
+        return Err(anyhow::anyhow!("drawer_id contains null byte"));
+    }
+    for (i, c) in s.char_indices() {
+        if c.is_control() {
+            return Err(anyhow::anyhow!(
+                "drawer_id contains control character U+{:04X} at position {i}",
+                c as u32
+            ));
+        }
+    }
+    Ok(s)
+}
+
+/// Validate ISO-ish date strings. Accepts: YYYY, YYYY-MM, YYYY-MM-DD,
+/// YYYY-MM-DD HH:MM:SS, empty string, None.
+/// Rejects natural-language dates ("yesterday", "March 2026") and garbage.
+pub fn sanitize_iso_date(val: Option<&str>) -> anyhow::Result<Option<&str>> {
+    let Some(raw) = val else {
+        return Ok(None);
+    };
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    validate_iso_date_str(s).map(Some)
 }
 
 /// Validate a wing/room/agent name. Rejects null bytes, control chars,
 /// and strings that are too long.
-#[allow(clippy::needless_lifetimes)]
 pub fn sanitize_name<'a>(
     val: Option<&'a str>,
     field_name: &str,
@@ -100,7 +187,6 @@ pub fn sanitize_name<'a>(
 }
 
 /// Validate a required name (not optional — empty string is rejected).
-#[allow(clippy::needless_lifetimes)]
 pub fn sanitize_name_required<'a>(val: &'a str, field_name: &str) -> anyhow::Result<&'a str> {
     if val.is_empty() {
         return Err(anyhow::anyhow!("{field_name} must not be empty"));
@@ -128,8 +214,7 @@ fn validate_name_str(s: &str, field_name: &str) -> anyhow::Result<()> {
 }
 
 /// Validate content string. Rejects null bytes and over-size content.
-#[allow(clippy::needless_lifetimes)]
-pub fn sanitize_content<'a>(val: &'a str) -> anyhow::Result<&'a str> {
+pub fn sanitize_content(val: &str) -> anyhow::Result<&str> {
     if val.contains('\0') {
         return Err(anyhow::anyhow!("content contains null byte"));
     }
@@ -372,5 +457,95 @@ mod tests {
         let s = sanitize_search_query(q);
         assert!(!s.clean.is_empty());
         assert!(s.clean.chars().count() <= 250);
+    }
+
+    #[test]
+    fn palace_name_newtype_rejects_invalid() {
+        let ok = PalaceName::try_from("wing_alpha").unwrap();
+        assert_eq!(ok.as_ref(), "wing_alpha");
+        assert_eq!(ok.to_string(), "wing_alpha");
+        assert_eq!(String::from(ok.clone()), "wing_alpha");
+
+        let json = serde_json::to_string(&ok).unwrap();
+        assert_eq!(json, "\"wing_alpha\"");
+        let parsed: PalaceName = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, ok);
+
+        assert!(PalaceName::try_from("café").is_ok());
+        assert!(PalaceName::try_from("a".repeat(256)).is_ok());
+
+        assert!(PalaceName::try_from("").is_err());
+        assert!(PalaceName::try_from("a".repeat(257)).is_err());
+        assert!(PalaceName::try_from("bad\0name").is_err());
+        assert!(PalaceName::try_from("bad\nname").is_err());
+        assert!(PalaceName::try_from("bad\x07name").is_err());
+        assert!(serde_json::from_str::<PalaceName>("\"\"").is_err());
+        assert!(serde_json::from_str::<PalaceName>("\"bad\\u0000name\"").is_err());
+    }
+
+    #[test]
+    fn iso_date_newtype_table_ranges() {
+        let ok = IsoDate::try_from(" 2026-05-06T23:59:59 ").unwrap();
+        assert_eq!(ok.as_ref(), "2026-05-06T23:59:59");
+        assert_eq!(ok.to_string(), "2026-05-06T23:59:59");
+        assert_eq!(String::from(ok.clone()), "2026-05-06T23:59:59");
+
+        let json = serde_json::to_string(&ok).unwrap();
+        let parsed: IsoDate = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, ok);
+
+        for valid in [
+            "1970",
+            "2099",
+            "2026-01",
+            "2026-12-31",
+            "2026-05-06 00:00:00",
+            "2026-05-06T23:59:59",
+        ] {
+            assert!(IsoDate::try_from(valid).is_ok(), "should accept {valid}");
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "yesterday",
+            "東京",
+            "1969-12-31",
+            "2100-01-01",
+            "2026-00-01",
+            "2026-13-01",
+            "2026-01-00",
+            "2026-01-32",
+            "2026-01-01 24:00:00",
+            "2026-01-01 12:60:00",
+            "2026-01-01 12:00:60",
+            "2026-01-01 12:00:00:01",
+        ] {
+            assert!(
+                IsoDate::try_from(invalid).is_err(),
+                "should reject {invalid}"
+            );
+        }
+        assert!(serde_json::from_str::<IsoDate>("\"2026-13-01\"").is_err());
+    }
+
+    #[test]
+    fn drawer_id_newtype_nonempty() {
+        let ok = DrawerId::try_from("  drawer-123  ").unwrap();
+        assert_eq!(ok.as_ref(), "drawer-123");
+        assert_eq!(ok.to_string(), "drawer-123");
+        assert_eq!(String::from(ok.clone()), "drawer-123");
+
+        let json = serde_json::to_string(&ok).unwrap();
+        assert_eq!(json, "\"drawer-123\"");
+        let parsed: DrawerId = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, ok);
+
+        assert!(DrawerId::try_from("").is_err());
+        assert!(DrawerId::try_from("   \t ").is_err());
+        assert!(DrawerId::try_from("id\0null").is_err());
+        assert!(DrawerId::try_from("id\nnewline").is_err());
+        assert!(DrawerId::try_from("id\x07bell").is_err());
+        assert!(serde_json::from_str::<DrawerId>("\"   \"").is_err());
     }
 }

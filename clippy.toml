@@ -1,0 +1,10 @@
+# AI-code complexity and safety thresholds for MemPalace.
+# Enforced alongside [lints.clippy] in Cargo.toml.
+
+cognitive-complexity-threshold = 12
+too-many-lines-threshold = 60
+too-many-arguments-threshold = 5
+type-complexity-threshold = 100
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

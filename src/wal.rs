@@ -1,14 +1,6 @@
-// Write-Ahead Log — JSONL audit trail for all write operations.
-
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::Path;
-use std::sync::LazyLock;
-use std::time::SystemTime;
+// Audit log helpers — parameter redaction and UTC timestamp formatting.
 
 use serde_json::{json, Value};
-
-use crate::log;
 
 const REDACT_KEYS: &[&str] = &[
     "content",
@@ -19,110 +11,9 @@ const REDACT_KEYS: &[&str] = &[
     "content_preview",
 ];
 
-static WAL: LazyLock<WalLogger> = LazyLock::new(|| {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let dir = format!("{home}/.local/share/mempalace/wal");
-    WalLogger::new(&dir)
-});
-
-/// Log a write operation to the WAL (global singleton).
-pub fn log_write(operation: &str, params: Value) {
-    WAL.log(operation, params);
-}
-
-/// Read the last N WAL entries (newest first).
-pub fn read_entries(limit: usize) -> Vec<Value> {
-    WAL.read(limit)
-}
-
-struct WalLogger {
-    path: String,
-}
-
-impl WalLogger {
-    /// Create a new WAL logger. Directory is created with 0o700 perms.
-    /// File is created with 0o600 perms.
-    pub fn new(dir: &str) -> Self {
-        let dir_path = Path::new(dir);
-        let _ = std::fs::create_dir_all(dir_path);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dir_path, std::fs::Permissions::from_mode(0o700));
-        }
-        let file_path = dir_path.join("write_log.jsonl");
-        let path = file_path.to_str().unwrap_or("write_log.jsonl").to_string();
-
-        // Create file atomically with restricted permissions
-        if !file_path.exists() {
-            if let Ok(f) = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&file_path)
-            {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-                }
-            }
-        }
-
-        Self { path }
-    }
-
-    /// Log a write operation with redacted params.
-    pub fn log(&self, operation: &str, params: Value) {
-        let ts = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-
-        // Redact sensitive content
-        let safe_params = redact_params(&params);
-
-        let entry = json!({
-            "timestamp": ts,
-            "datetime": format_ts(ts),
-            "operation": operation,
-            "params": safe_params,
-        });
-
-        match OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&self.path)
-        {
-            Ok(mut f) => {
-                let line = serde_json::to_string(&entry).unwrap_or_default();
-                let _ = writeln!(f, "{line}");
-            }
-            Err(e) => {
-                log!("warn", "WAL write failed: {e}");
-            }
-        }
-    }
-
-    /// Read the last N WAL entries (newest first).
-    pub fn read(&self, limit: usize) -> Vec<Value> {
-        let content = match std::fs::read_to_string(&self.path) {
-            Ok(c) => c,
-            Err(_) => return vec![],
-        };
-        let mut entries: Vec<Value> = content
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .collect();
-        entries.reverse();
-        entries.truncate(limit);
-        entries
-    }
-}
-
-fn redact_params(params: &Value) -> Value {
-    let obj = match params.as_object() {
-        Some(o) => o,
-        None => return params.clone(),
+pub(crate) fn redact_params(params: &Value) -> Value {
+    let Some(obj) = params.as_object() else {
+        return params.clone();
     };
     let mut safe = serde_json::Map::new();
     for (k, v) in obj {
@@ -139,28 +30,33 @@ fn redact_params(params: &Value) -> Value {
     Value::Object(safe)
 }
 
-fn format_ts(secs: u64) -> String {
-    let days = secs / 86400;
+fn is_leap_year(year: u64) -> bool {
+    year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
+}
+
+pub(crate) fn format_ts(secs: u64) -> String {
+    let mut remaining_days = secs / 86400;
     let time = secs % 86400;
-    let year = 1970 + (days as f64 / 365.25) as i64;
-    let day_of_year = days as i64 - ((year - 1970) * 365 + ((year - 1969) / 4));
-    let month_days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    let mut month = 1;
-    let mut remaining = day_of_year;
-    for (i, md) in month_days.iter().enumerate() {
-        let mdays = if i == 1 && year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
-            29
-        } else {
-            *md
-        } as i64;
-        if remaining < mdays {
-            month = i as i64 + 1;
+    let mut year = 1970u64;
+    loop {
+        let year_days = if is_leap_year(year) { 366 } else { 365 };
+        if remaining_days < year_days {
             break;
         }
-        remaining -= mdays;
-        month = i as i64 + 1;
+        remaining_days -= year_days;
+        year += 1;
     }
-    let day = remaining + 1;
+    let month_days: [u64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut month = 1u64;
+    for (i, &md) in month_days.iter().enumerate() {
+        let mdays = if i == 1 && is_leap_year(year) { 29 } else { md };
+        if remaining_days < mdays {
+            break;
+        }
+        remaining_days -= mdays;
+        month += 1;
+    }
+    let day = remaining_days + 1;
     let hour = time / 3600;
     let min = (time % 3600) / 60;
     let sec = time % 60;
@@ -204,18 +100,6 @@ mod tests {
         assert!(result["entry"].as_str().unwrap().contains("REDACTED"));
         assert!(result["document"].as_str().unwrap().contains("REDACTED"));
         assert_eq!(result["wing"], "f");
-    }
-
-    #[test]
-    fn test_wal_global_write_and_read() {
-        let test_op = format!(
-            "test_{}",
-            std::time::UNIX_EPOCH.elapsed().unwrap().as_millis()
-        );
-        log_write(&test_op, json!({"key": "val", "content": "secret"}));
-        let entries = read_entries(100);
-        let found = entries.iter().any(|e| e["operation"] == test_op);
-        assert!(found, "WAL entry for {test_op} not found");
     }
 
     #[test]

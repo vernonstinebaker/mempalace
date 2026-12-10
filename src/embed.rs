@@ -1,5 +1,5 @@
 use crate::log::log;
-/// Pure-Rust ONNX embedding using tract-onnx + HuggingFace tokenizers.
+/// Pure-Rust ONNX embedding using tract-onnx + `HuggingFace` tokenizers.
 /// Loads all-MiniLM-L6-v2 (384-dim) and produces L2-normalised float32 vectors.
 /// Returns None on any failure so callers can gracefully fall back to FTS5.
 use anyhow::Result;
@@ -44,10 +44,15 @@ impl Embedder {
             .encode(text, true)
             .map_err(|e| anyhow::anyhow!("tokenize error: {e}"))?;
 
-        let ids: Vec<i64> = encoding.get_ids().iter().map(|&x| x as i64).collect();
+        let ids: Vec<i64> = encoding.get_ids().iter().copied().map(i64::from).collect();
         let mask_raw: Vec<u32> = encoding.get_attention_mask().to_vec();
-        let mask: Vec<i64> = mask_raw.iter().map(|&x| x as i64).collect();
-        let type_ids: Vec<i64> = encoding.get_type_ids().iter().map(|&x| x as i64).collect();
+        let mask: Vec<i64> = mask_raw.iter().copied().map(i64::from).collect();
+        let type_ids: Vec<i64> = encoding
+            .get_type_ids()
+            .iter()
+            .copied()
+            .map(i64::from)
+            .collect();
 
         let seq_len = ids.len();
 
@@ -67,7 +72,10 @@ impl Embedder {
         // Attention-mask-weighted mean pool (matches ChromaDB / sentence-transformers).
         // Only average over real (non-padding) tokens — mask value 1 = real, 0 = padding.
         let hidden2d = hidden.slice(s![0, .., ..]); // [seq_len, 384]
-        let mask_f32: Vec<f32> = mask_raw.iter().map(|&x| x as f32).collect();
+        let mask_f32: Vec<f32> = mask_raw
+            .iter()
+            .map(|&x| f32::from(u16::try_from(x).unwrap_or(u16::MAX)))
+            .collect();
         let mask_sum: f32 = mask_f32.iter().sum::<f32>().max(1e-9);
         let mean: Vec<f32> = (0..384)
             .map(|d| {

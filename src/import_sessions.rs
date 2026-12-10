@@ -1,5 +1,10 @@
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
 use anyhow::Result;
 use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
 
 use crate::db::Database;
 use crate::embed::Embedder;
@@ -10,93 +15,151 @@ use crate::log::log;
 pub struct RawSession {
     pub id: String,
     pub title: String,
-    /// Unix milliseconds of last update; drives incremental sync + filed_at.
+    /// Unix milliseconds of last update; drives incremental sync and `filed_at`.
     pub updated_at_ms: i64,
     /// Fully composed drawer body text.
     pub content: String,
 }
 
+/// Configuration for [`import_raw_sessions`].
+pub struct ImportConfig<'a> {
+    pub source_key: &'a str,
+    pub wing: &'a str,
+    pub id_prefix: &'a str,
+    pub full: bool,
+}
+
+/// Per-source imported session counts returned by [`import_auto`].
+pub type ImportCounts = Vec<(String, usize)>;
+
 /// Shared session→drawer pipeline used by every source adapter.
 ///
-/// - Incremental: skips sessions with `updated_at_ms <= sync_state` unless `full`.
+/// - Incremental: skips sessions with `updated_at_ms <= sync_state` unless `cfg.full`.
 /// - Dedup: skips upsert when an existing drawer has byte-identical content.
 /// - Stable IDs: drawer id = `{id_prefix}{session.id}`.
 /// - Records max `updated_at_ms` in `sync_state` for the next run.
 pub fn import_raw_sessions(
     db: &Database,
-    source_key: &str,
-    wing: &str,
-    id_prefix: &str,
+    cfg: &ImportConfig<'_>,
     sessions: Vec<RawSession>,
     embedder: Option<&Embedder>,
-    full: bool,
 ) -> Result<usize> {
-    let since: Option<i64> = if full {
+    let since = if cfg.full {
         None
     } else {
-        let last = db.get_sync_state(source_key);
-        if last > 0 {
-            Some(last)
-        } else {
-            None
-        }
+        Some(db.get_sync_state(cfg.source_key)).filter(|&ts| ts > 0)
     };
 
     let mut count = 0usize;
-    let mut max_ts: i64 = since.unwrap_or(0);
+    let mut max_ts = since.unwrap_or(0);
 
     for session in sessions {
-        if let Some(cut) = since {
-            if session.updated_at_ms <= cut {
-                continue;
-            }
-        }
-
-        let room = if session.title.is_empty() {
-            format!("session-{}", &session.id[..session.id.len().min(8)])
-        } else {
-            slugify(&session.title)
-        };
-
-        let drawer_id = format!("{id_prefix}{}", session.id);
-
-        // Skip unchanged content so re-imports don't count as new imports.
-        if db.get_drawer_content(&drawer_id)?.as_deref() == Some(session.content.as_str()) {
-            if session.updated_at_ms > max_ts {
-                max_ts = session.updated_at_ms;
-            }
+        if since.is_some_and(|cut| session.updated_at_ms <= cut) {
             continue;
         }
-
-        let filed_at = millis_to_dt(session.updated_at_ms);
-        match db.upsert_drawer(
-            &drawer_id,
-            wing,
-            &room,
-            &session.content,
-            None,
-            "import-sessions",
-            Some(&filed_at),
-            embedder,
-        ) {
-            Ok(_) => count += 1,
-            Err(e) => log!("warn", "skipping session {}: {e}", session.id),
+        if upsert_if_changed(db, cfg, &session, embedder)? {
+            count += 1;
         }
-
-        if session.updated_at_ms > max_ts {
-            max_ts = session.updated_at_ms;
-        }
+        max_ts = max_ts.max(session.updated_at_ms);
     }
 
-    // Record the max timestamp for next incremental sync
     if max_ts > since.unwrap_or(0) {
-        db.set_sync_state(source_key, max_ts)?;
+        db.set_sync_state(cfg.source_key, max_ts)?;
     }
 
     Ok(count)
 }
 
-/// Import OpenCode sessions from opencode.db into the palace.
+fn upsert_if_changed(
+    db: &Database,
+    cfg: &ImportConfig<'_>,
+    session: &RawSession,
+    embedder: Option<&Embedder>,
+) -> Result<bool> {
+    let drawer_id = format!("{}{}", cfg.id_prefix, session.id);
+    if db.get_drawer_content(&drawer_id)?.as_deref() == Some(session.content.as_str()) {
+        return Ok(false);
+    }
+
+    let room = if session.title.is_empty() {
+        format!("session-{}", &session.id[..session.id.len().min(8)])
+    } else {
+        slugify(&session.title)
+    };
+    let filed_at = millis_to_dt(session.updated_at_ms);
+
+    match db.upsert_drawer(
+        &drawer_id,
+        cfg.wing,
+        &room,
+        &session.content,
+        None,
+        "import-sessions",
+        Some(&filed_at),
+        embedder,
+    ) {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            log!("warn", "skipping session {}: {e}", session.id);
+            Ok(false)
+        }
+    }
+}
+
+/// Collapse git worktree paths (`<project>/.worktrees/<wt>` and
+/// `<project>/.claude/worktrees/<wt>`) into `<project>`.
+pub fn normalize_worktree_path(path: &str) -> String {
+    for marker in ["/.claude/worktrees/", "/.worktrees/"] {
+        if let Some((prefix, _)) = path.split_once(marker) {
+            if !prefix.is_empty() {
+                return prefix.to_string();
+            }
+        }
+    }
+    path.to_string()
+}
+
+struct SessionDraft<'a> {
+    id: &'a str,
+    title: &'a str,
+    updated_at_ms: i64,
+    cwd: &'a str,
+    tool_line: &'a str,
+    first_user: Option<&'a str>,
+    summary: &'a str,
+    body: &'a str,
+}
+
+fn format_session_content(draft: &SessionDraft<'_>) -> String {
+    let mut content = String::new();
+    if draft.title.is_empty() {
+        let short = &draft.id[..draft.id.len().min(16)];
+        let _ = writeln!(content, "Session: {short}");
+    } else {
+        let _ = writeln!(content, "Session: {}", draft.title);
+    }
+    let _ = write!(content, "Date: {}", millis_to_dt(draft.updated_at_ms));
+    if !draft.cwd.is_empty() {
+        let dir = normalize_worktree_path(draft.cwd);
+        let _ = write!(content, "\nDirectory: {dir}");
+    }
+    if !draft.tool_line.is_empty() {
+        let _ = write!(content, "\n{}", draft.tool_line);
+    }
+    if let Some(first) = draft.first_user {
+        let truncated: String = first.chars().take(200).collect();
+        let _ = write!(content, "\nFirst message: {truncated}");
+    }
+    if !draft.summary.is_empty() {
+        let _ = write!(content, "\n{}", draft.summary);
+    }
+    if !draft.body.is_empty() {
+        let _ = write!(content, "\n{}", draft.body);
+    }
+    content
+}
+
+/// Import `OpenCode` sessions from `opencode.db` into the palace.
 /// Each session becomes one drawer: wing="opencode", room=slugified title.
 /// Content = timestamp + title + directory + tool summary + first message + assistant text.
 /// Pass full=true to re-import all sessions; default is incremental (only new/changed).
@@ -108,81 +171,180 @@ pub fn import_sessions(
 ) -> Result<usize> {
     let oc = open_readonly(oc_db_path)?;
     let sessions = collect_opencode_style(&oc)?;
-    import_raw_sessions(
-        db,
-        "opencode_sessions",
-        "opencode",
-        "oc_session_",
-        sessions,
-        embedder,
+    let cfg = ImportConfig {
+        source_key: "opencode_sessions",
+        wing: "opencode",
+        id_prefix: "oc_session_",
         full,
-    )
+    };
+    import_raw_sessions(db, &cfg, sessions, embedder)
 }
 
-/// Open another tool's SQLite database strictly read-only — never mutate it.
+/// Open another tool's `SQLite` database strictly read-only — never mutate it.
 pub(crate) fn open_readonly(path: &str) -> Result<Connection> {
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     Ok(Connection::open_with_flags(path, flags)?)
 }
 
+// ── Shared JSONL message types ────────────────────────────────────────────────
+
+#[derive(Default)]
+struct ChatTurns {
+    user: Vec<String>,
+    assistant: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MessageContent {
+    Text(String),
+    Blocks(Vec<ContentBlock>),
+}
+
+#[derive(Deserialize)]
+struct ContentBlock {
+    #[serde(rename = "type")]
+    block_type: Option<String>,
+    text: Option<String>,
+}
+
+fn push_content_texts(
+    content: Option<MessageContent>,
+    allow_io_types: bool,
+    out: &mut Vec<String>,
+) {
+    let Some(content) = content else {
+        return;
+    };
+    match content {
+        MessageContent::Text(s) => push_trimmed(out, &s),
+        MessageContent::Blocks(blocks) => {
+            for block in blocks {
+                let kind_ok = match block.block_type.as_deref() {
+                    Some("text") => true,
+                    Some("input_text" | "output_text") | None => allow_io_types,
+                    Some(_) => false,
+                };
+                if kind_ok {
+                    if let Some(t) = block.text {
+                        push_trimmed(out, &t);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn push_trimmed(out: &mut Vec<String>, text: &str) {
+    let trimmed = text.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_string());
+    }
+}
+
 // ── Codex adapter ─────────────────────────────────────────────────────────────
+
+type CodexIndex = HashMap<String, (String, Option<i64>)>;
+
+#[derive(Deserialize)]
+struct CodexIndexEntry {
+    id: String,
+    #[serde(default)]
+    thread_name: String,
+    updated_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CodexRolloutLine {
+    #[serde(rename = "type", default)]
+    record_type: String,
+    #[serde(default)]
+    role: String,
+    content: Option<MessageContent>,
+    payload: Option<CodexPayload>,
+}
+
+#[derive(Deserialize, Default)]
+struct CodexPayload {
+    #[serde(rename = "type", default)]
+    payload_type: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    cwd: String,
+    timestamp: Option<String>,
+    #[serde(default)]
+    role: String,
+    content: Option<MessageContent>,
+    message: Option<String>,
+}
+
+#[derive(Default)]
+struct CodexRolloutState {
+    id: String,
+    cwd: String,
+    meta_ts_ms: Option<i64>,
+    primary_user: Vec<String>,
+    primary_assistant: Vec<String>,
+    fallback_user: Vec<String>,
+    fallback_assistant: Vec<String>,
+}
 
 /// Import Codex CLI sessions (`~/.codex`) into the palace.
 /// Wing="codex", stable drawer IDs `codex_{session_id}`.
 pub fn import_codex(
     db: &Database,
-    codex_home: &std::path::Path,
+    codex_home: &Path,
     embedder: Option<&Embedder>,
     full: bool,
 ) -> Result<usize> {
-    let sessions = collect_codex_sessions(codex_home)?;
-    import_raw_sessions(
-        db,
-        "codex_sessions",
-        "codex",
-        "codex_",
-        sessions,
-        embedder,
+    let sessions = collect_codex_sessions(codex_home);
+    let cfg = ImportConfig {
+        source_key: "codex_sessions",
+        wing: "codex",
+        id_prefix: "codex_",
         full,
-    )
+    };
+    import_raw_sessions(db, &cfg, sessions, embedder)
 }
 
 /// Collect normalized sessions from a Codex home directory.
 ///
 /// Layout: `sessions/YYYY/MM/DD/rollout-*.jsonl` where line 1 is
-/// `session_meta` (payload.id / payload.cwd / payload.timestamp) followed by
-/// `response_item` payloads. Titles and last-update times come from
-/// `session_index.jsonl` when available.
-pub fn collect_codex_sessions(codex_home: &std::path::Path) -> Result<Vec<RawSession>> {
-    // Titles + updated_at from the index, keyed by session id.
-    let mut index: std::collections::HashMap<String, (String, Option<i64>)> =
-        std::collections::HashMap::new();
-    let index_path = codex_home.join("session_index.jsonl");
-    if let Ok(text) = std::fs::read_to_string(&index_path) {
-        for line in text.lines() {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            let Some(id) = v.get("id").and_then(|x| x.as_str()).map(str::to_string) else {
-                continue;
-            };
-            let title = v
-                .get("thread_name")
-                .and_then(|x| x.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let updated = v
-                .get("updated_at")
-                .and_then(|x| x.as_str())
-                .and_then(parse_rfc3339_ms);
-            index.insert(id, (title, updated));
-        }
-    }
+/// `session_meta` (`payload.id` / `payload.cwd` / `payload.timestamp`) followed by
+/// `response_item` or legacy `event_msg`/`message` payloads. Titles and last-update
+/// times come from `session_index.jsonl` when available.
+pub fn collect_codex_sessions(codex_home: &Path) -> Vec<RawSession> {
+    let index = load_codex_index(codex_home);
+    let rollouts = find_codex_rollouts(codex_home);
+    let max_chars = session_max_chars();
 
-    let mut rollouts: Vec<std::path::PathBuf> = Vec::new();
-    let sessions_root = codex_home.join("sessions");
-    let mut stack = vec![sessions_root];
+    rollouts
+        .into_iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .filter_map(|text| parse_codex_rollout(&text, &index, max_chars))
+        .collect()
+}
+
+fn load_codex_index(codex_home: &Path) -> CodexIndex {
+    let mut index = CodexIndex::new();
+    let Ok(text) = std::fs::read_to_string(codex_home.join("session_index.jsonl")) else {
+        return index;
+    };
+    for line in text.lines() {
+        let Ok(entry) = serde_json::from_str::<CodexIndexEntry>(line) else {
+            continue;
+        };
+        let updated = entry.updated_at.as_deref().and_then(parse_rfc3339_ms);
+        index.insert(entry.id, (entry.thread_name, updated));
+    }
+    index
+}
+
+fn find_codex_rollouts(codex_home: &Path) -> Vec<PathBuf> {
+    let mut rollouts = Vec::new();
+    let mut stack = vec![codex_home.join("sessions")];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -197,109 +359,104 @@ pub fn collect_codex_sessions(codex_home: &std::path::Path) -> Result<Vec<RawSes
         }
     }
     rollouts.sort();
+    rollouts
+}
 
-    let max_chars = session_max_chars();
-    let mut out = Vec::new();
-
-    for path in rollouts {
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-
-        let mut id = String::new();
-        let mut cwd = String::new();
-        let mut meta_ts_ms: Option<i64> = None;
-        let mut user_texts: Vec<String> = Vec::new();
-        let mut assistant_texts: Vec<String> = Vec::new();
-
-        for line in text.lines() {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue; // malformed line — skip, keep going
-            };
-            match v.get("type").and_then(|t| t.as_str()) {
-                Some("session_meta") => {
-                    let payload = v.get("payload").cloned().unwrap_or(serde_json::Value::Null);
-                    id = payload
-                        .get("id")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    cwd = payload
-                        .get("cwd")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    meta_ts_ms = payload
-                        .get("timestamp")
-                        .and_then(|x| x.as_str())
-                        .and_then(parse_rfc3339_ms);
-                }
-                Some("response_item") => {
-                    let payload = v.get("payload").cloned().unwrap_or(serde_json::Value::Null);
-                    if payload.get("type").and_then(|t| t.as_str()) != Some("message") {
-                        continue;
-                    }
-                    let role = payload.get("role").and_then(|r| r.as_str()).unwrap_or("");
-                    // Only real conversation turns; never developer/system boilerplate.
-                    let bucket = match role {
-                        "user" => &mut user_texts,
-                        "assistant" => &mut assistant_texts,
-                        _ => continue,
-                    };
-                    if let Some(items) = payload.get("content").and_then(|c| c.as_array()) {
-                        for item in items {
-                            if let Some(t) = item.get("text").and_then(|t| t.as_str()) {
-                                let trimmed = t.trim();
-                                if !trimmed.is_empty() {
-                                    bucket.push(trimmed.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => continue, // event_msg, function_call, etc.
-            }
+fn parse_codex_rollout(text: &str, index: &CodexIndex, max_chars: usize) -> Option<RawSession> {
+    let mut state = CodexRolloutState::default();
+    for line in text.lines() {
+        if let Ok(rec) = serde_json::from_str::<CodexRolloutLine>(line) {
+            apply_codex_record(rec, &mut state);
         }
-
-        if id.is_empty() {
-            continue;
-        }
-
-        let (title, index_updated) = index.get(&id).cloned().unwrap_or((String::new(), None));
-        let updated_at_ms = index_updated.or(meta_ts_ms).unwrap_or(0);
-
-        let title_line = if title.is_empty() {
-            format!("Session: {}", &id[..id.len().min(16)])
-        } else {
-            format!("Session: {title}")
-        };
-        let mut content = String::new();
-        content.push_str(&title_line);
-        content.push('\n');
-        content.push_str(&format!("Date: {}", millis_to_dt(updated_at_ms)));
-        if !cwd.is_empty() {
-            content.push('\n');
-            content.push_str(&format!("Directory: {cwd}"));
-        }
-        if let Some(first) = user_texts.first() {
-            let truncated: String = first.chars().take(200).collect();
-            content.push_str(&format!("\nFirst message: {truncated}"));
-        }
-        let body = head_tail_texts(&assistant_texts, max_chars);
-        if !body.is_empty() {
-            content.push('\n');
-            content.push_str(&body);
-        }
-
-        out.push(RawSession {
-            id,
-            title,
-            updated_at_ms,
-            content,
-        });
+    }
+    if state.id.is_empty() {
+        return None;
     }
 
-    Ok(out)
+    let user_texts = if state.primary_user.is_empty() {
+        state.fallback_user
+    } else {
+        state.primary_user
+    };
+    let assistant_texts = if state.primary_assistant.is_empty() {
+        state.fallback_assistant
+    } else {
+        state.primary_assistant
+    };
+
+    let (title, index_updated) = index.get(&state.id).cloned().unwrap_or_default();
+    let updated_at_ms = index_updated.or(state.meta_ts_ms).unwrap_or(0);
+    let body = head_tail_texts(&assistant_texts, max_chars);
+    let content = format_session_content(&SessionDraft {
+        id: &state.id,
+        title: &title,
+        updated_at_ms,
+        cwd: &state.cwd,
+        tool_line: "",
+        first_user: user_texts.first().map(String::as_str),
+        summary: "",
+        body: &body,
+    });
+
+    Some(RawSession {
+        id: state.id,
+        title,
+        updated_at_ms,
+        content,
+    })
+}
+
+fn apply_codex_record(rec: CodexRolloutLine, state: &mut CodexRolloutState) {
+    match rec.record_type.as_str() {
+        "session_meta" => {
+            if let Some(payload) = rec.payload {
+                state.id = payload.id;
+                state.cwd = payload.cwd;
+                state.meta_ts_ms = payload.timestamp.as_deref().and_then(parse_rfc3339_ms);
+            }
+        }
+        "response_item" => apply_codex_response_item(rec.payload, state),
+        "event_msg" => apply_codex_event_msg(rec.payload, state),
+        "message" => {
+            let bucket = match rec.role.as_str() {
+                "user" => &mut state.fallback_user,
+                "assistant" => &mut state.fallback_assistant,
+                _ => return,
+            };
+            push_content_texts(rec.content, true, bucket);
+        }
+        _ => {}
+    }
+}
+
+fn apply_codex_response_item(payload: Option<CodexPayload>, state: &mut CodexRolloutState) {
+    let Some(payload) = payload else {
+        return;
+    };
+    if payload.payload_type != "message" {
+        return;
+    }
+    // Only real conversation turns; never developer/system boilerplate.
+    let bucket = match payload.role.as_str() {
+        "user" => &mut state.primary_user,
+        "assistant" => &mut state.primary_assistant,
+        _ => return,
+    };
+    push_content_texts(payload.content, true, bucket);
+}
+
+fn apply_codex_event_msg(payload: Option<CodexPayload>, state: &mut CodexRolloutState) {
+    let Some(payload) = payload else {
+        return;
+    };
+    let Some(msg) = payload.message else {
+        return;
+    };
+    match payload.payload_type.as_str() {
+        "user_message" => push_trimmed(&mut state.fallback_user, &msg),
+        "agent_message" => push_trimmed(&mut state.fallback_assistant, &msg),
+        _ => {}
+    }
 }
 
 /// Parse an RFC3339 timestamp ("2026-08-04T09:59:24.241258Z") to unix millis.
@@ -313,10 +470,7 @@ pub(crate) fn parse_rfc3339_ms(s: &str) -> Option<i64> {
     let day: u32 = dp.next()?.parse().ok()?;
 
     let time = time.trim_end_matches('Z').trim_end_matches("+00:00");
-    let (hms, frac) = match time.split_once('.') {
-        Some((a, b)) => (a, b),
-        None => (time, ""),
-    };
+    let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
     let mut tp = hms.split(':');
     let hour: i64 = tp.next()?.parse().ok()?;
     let min: i64 = tp.next()?.parse().ok()?;
@@ -325,9 +479,8 @@ pub(crate) fn parse_rfc3339_ms(s: &str) -> Option<i64> {
     let frac_ms: i64 = if frac.is_empty() {
         0
     } else {
-        let digits = frac.chars().take(3).collect::<String>();
-        let padded = format!("{digits:0<3}");
-        padded.parse().unwrap_or(0)
+        let digits: String = frac.chars().take(3).collect();
+        format!("{digits:0<3}").parse().unwrap_or(0)
     };
 
     let days = days_from_civil(year, month, day);
@@ -339,44 +492,87 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
-    let mp = (m as i64 + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let mp = (i64::from(m) + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
 }
 
+/// Civil date `(year, month, day)` from days since 1970-01-01 (Howard Hinnant).
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d)
+}
+
 // ── Grok Build adapter ────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct GrokSummary {
+    info: Option<GrokSessionInfo>,
+    #[serde(default)]
+    num_chat_messages: i64,
+    updated_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GrokSessionInfo {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    cwd: String,
+}
+
+#[derive(Deserialize)]
+struct GrokChatLine {
+    #[serde(rename = "type", default)]
+    role: String,
+    content: Option<MessageContent>,
+}
 
 /// Import Grok Build sessions (`~/.grok`) into the palace.
 /// Wing="grok", stable drawer IDs `grok_{session_id}`.
 pub fn import_grok(
     db: &Database,
-    grok_home: &std::path::Path,
+    grok_home: &Path,
     embedder: Option<&Embedder>,
     full: bool,
 ) -> Result<usize> {
-    let sessions = collect_grok_sessions(grok_home)?;
-    import_raw_sessions(
-        db,
-        "grok_sessions",
-        "grok",
-        "grok_",
-        sessions,
-        embedder,
+    let sessions = collect_grok_sessions(grok_home);
+    let cfg = ImportConfig {
+        source_key: "grok_sessions",
+        wing: "grok",
+        id_prefix: "grok_",
         full,
-    )
+    };
+    import_raw_sessions(db, &cfg, sessions, embedder)
 }
 
 /// Collect normalized sessions from a Grok home directory.
 ///
 /// Layout: `sessions/<url-encoded-cwd>/<uuid>/` with `summary.json`
-/// (info.id, info.cwd, updated_at, num_chat_messages) and
+/// (`info.id`, `info.cwd`, `updated_at`, `num_chat_messages`) and
 /// `chat_history.jsonl` lines of
 /// `{type: system|user|assistant, content: string | [{type:"text",text}]}`.
-pub fn collect_grok_sessions(grok_home: &std::path::Path) -> Result<Vec<RawSession>> {
-    let sessions_root = grok_home.join("sessions");
-    let mut session_dirs: Vec<std::path::PathBuf> = Vec::new();
-    let mut stack = vec![sessions_root];
+pub fn collect_grok_sessions(grok_home: &Path) -> Vec<RawSession> {
+    let dirs = find_grok_session_dirs(grok_home);
+    let max_chars = session_max_chars();
+    dirs.into_iter()
+        .filter_map(|dir| parse_grok_session(&dir, max_chars))
+        .collect()
+}
+
+fn find_grok_session_dirs(grok_home: &Path) -> Vec<PathBuf> {
+    let mut session_dirs = Vec::new();
+    let mut stack = vec![grok_home.join("sessions")];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -384,7 +580,6 @@ pub fn collect_grok_sessions(grok_home: &std::path::Path) -> Result<Vec<RawSessi
         for entry in entries.flatten() {
             let p = entry.path();
             if p.is_dir() {
-                // Leaf dirs contain summary.json; deeper dirs are project buckets.
                 if p.join("summary.json").is_file() {
                     session_dirs.push(p);
                 } else {
@@ -394,108 +589,63 @@ pub fn collect_grok_sessions(grok_home: &std::path::Path) -> Result<Vec<RawSessi
         }
     }
     session_dirs.sort();
+    session_dirs
+}
 
-    let max_chars = session_max_chars();
-    let mut out = Vec::new();
-
-    for dir in session_dirs {
-        let Ok(summary_text) = std::fs::read_to_string(dir.join("summary.json")) else {
-            continue;
-        };
-        let Ok(summary) = serde_json::from_str::<serde_json::Value>(&summary_text) else {
-            continue;
-        };
-        let id = summary
-            .pointer("/info/id")
-            .and_then(|x| x.as_str())
-            .unwrap_or_default()
-            .to_string();
-        if id.is_empty() {
-            continue;
-        }
-        let num_msgs = summary
-            .get("num_chat_messages")
-            .and_then(|x| x.as_i64())
-            .unwrap_or(0);
-        if num_msgs == 0 {
-            continue; // empty session — nothing worth remembering
-        }
-        let cwd = summary
-            .pointer("/info/cwd")
-            .and_then(|x| x.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let updated_at_ms = summary
-            .get("updated_at")
-            .and_then(|x| x.as_str())
-            .and_then(parse_rfc3339_ms)
-            .unwrap_or(0);
-
-        let mut user_texts: Vec<String> = Vec::new();
-        let mut assistant_texts: Vec<String> = Vec::new();
-        if let Ok(text) = std::fs::read_to_string(dir.join("chat_history.jsonl")) {
-            for line in text.lines() {
-                let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                    continue;
-                };
-                let role = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                let bucket = match role {
-                    "user" => &mut user_texts,
-                    "assistant" => &mut assistant_texts,
-                    _ => continue, // system boilerplate never imported
-                };
-                match v.get("content") {
-                    Some(serde_json::Value::String(s)) => {
-                        let trimmed = s.trim();
-                        if !trimmed.is_empty() {
-                            bucket.push(trimmed.to_string());
-                        }
-                    }
-                    Some(serde_json::Value::Array(items)) => {
-                        for item in items {
-                            if item.get("type").and_then(|t| t.as_str()) == Some("text") {
-                                if let Some(t) = item.get("text").and_then(|t| t.as_str()) {
-                                    let trimmed = t.trim();
-                                    if !trimmed.is_empty() {
-                                        bucket.push(trimmed.to_string());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let title_line = format!("Session: {}", &id[..id.len().min(16)]);
-        let mut content = String::new();
-        content.push_str(&title_line);
-        content.push('\n');
-        content.push_str(&format!("Date: {}", millis_to_dt(updated_at_ms)));
-        if !cwd.is_empty() {
-            content.push('\n');
-            content.push_str(&format!("Directory: {cwd}"));
-        }
-        if let Some(first) = user_texts.first() {
-            let truncated: String = first.chars().take(200).collect();
-            content.push_str(&format!("\nFirst message: {truncated}"));
-        }
-        let body = head_tail_texts(&assistant_texts, max_chars);
-        if !body.is_empty() {
-            content.push('\n');
-            content.push_str(&body);
-        }
-
-        out.push(RawSession {
-            id,
-            title: String::new(), // Grok summaries carry no title; pipeline slugs the id
-            updated_at_ms,
-            content,
-        });
+fn parse_grok_session(dir: &Path, max_chars: usize) -> Option<RawSession> {
+    let summary_text = std::fs::read_to_string(dir.join("summary.json")).ok()?;
+    let summary: GrokSummary = serde_json::from_str(&summary_text).ok()?;
+    if summary.num_chat_messages == 0 {
+        return None;
+    }
+    let info = summary.info?;
+    if info.id.is_empty() {
+        return None;
     }
 
-    Ok(out)
+    let updated_at_ms = summary
+        .updated_at
+        .as_deref()
+        .and_then(parse_rfc3339_ms)
+        .unwrap_or(0);
+    let turns = parse_grok_chat_history(dir);
+    let body = head_tail_texts(&turns.assistant, max_chars);
+    let content = format_session_content(&SessionDraft {
+        id: &info.id,
+        title: "",
+        updated_at_ms,
+        cwd: &info.cwd,
+        tool_line: "",
+        first_user: turns.user.first().map(String::as_str),
+        summary: "",
+        body: &body,
+    });
+
+    Some(RawSession {
+        id: info.id,
+        title: String::new(),
+        updated_at_ms,
+        content,
+    })
+}
+
+fn parse_grok_chat_history(dir: &Path) -> ChatTurns {
+    let mut turns = ChatTurns::default();
+    let Ok(text) = std::fs::read_to_string(dir.join("chat_history.jsonl")) else {
+        return turns;
+    };
+    for line in text.lines() {
+        let Ok(msg) = serde_json::from_str::<GrokChatLine>(line) else {
+            continue;
+        };
+        let bucket = match msg.role.as_str() {
+            "user" => &mut turns.user,
+            "assistant" => &mut turns.assistant,
+            _ => continue, // system boilerplate never imported
+        };
+        push_content_texts(msg.content, false, bucket);
+    }
+    turns
 }
 
 // ── Zcode adapter ─────────────────────────────────────────────────────────────
@@ -509,19 +659,17 @@ pub fn import_zcode(
     full: bool,
 ) -> Result<usize> {
     let sessions = collect_zcode_sessions(zcode_db_path)?;
-    import_raw_sessions(
-        db,
-        "zcode_sessions",
-        "zcode",
-        "zc_",
-        sessions,
-        embedder,
+    let cfg = ImportConfig {
+        source_key: "zcode_sessions",
+        wing: "zcode",
+        id_prefix: "zc_",
         full,
-    )
+    };
+    import_raw_sessions(db, &cfg, sessions, embedder)
 }
 
 /// Collect normalized sessions from a Zcode database. The schema
-/// (`session`/`message`/`part` with JSON `data`) matches OpenCode's, so the
+/// (`session`/`message`/`part` with JSON `data`) matches `OpenCode`'s, so the
 /// same extraction path is reused. The source DB is opened read-only.
 pub fn collect_zcode_sessions(zcode_db_path: &str) -> Result<Vec<RawSession>> {
     let conn = open_readonly(zcode_db_path)?;
@@ -532,52 +680,93 @@ pub fn collect_zcode_sessions(zcode_db_path: &str) -> Result<Vec<RawSession>> {
 
 pub const SOURCE_NAMES: &[&str] = &["opencode", "codex", "grok", "zcode"];
 
+/// Typed session source selector for CLI and MCP routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionSource {
+    Auto,
+    OpenCode,
+    Codex,
+    Grok,
+    Zcode,
+}
+
+impl SessionSource {
+    /// All concrete (non-`Auto`) session sources in canonical import order.
+    pub const CONCRETE: [Self; 4] = [Self::OpenCode, Self::Codex, Self::Grok, Self::Zcode];
+
+    /// Parse a CLI or MCP source string into a typed [`SessionSource`].
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "opencode" => Ok(Self::OpenCode),
+            "codex" => Ok(Self::Codex),
+            "grok" => Ok(Self::Grok),
+            "zcode" => Ok(Self::Zcode),
+            other => anyhow::bail!(
+                "InvalidSource: unknown session source '{other}' (expected one of: auto, {})",
+                SOURCE_NAMES.join(", ")
+            ),
+        }
+    }
+
+    /// Canonical lowercase identifier for this source.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::OpenCode => "opencode",
+            Self::Codex => "codex",
+            Self::Grok => "grok",
+            Self::Zcode => "zcode",
+        }
+    }
+}
+
 /// Filesystem locations of every known session store, env-overridable.
 pub struct SourcePaths {
-    pub opencode_db: std::path::PathBuf,
-    pub codex_home: std::path::PathBuf,
-    pub grok_home: std::path::PathBuf,
-    pub zcode_db: std::path::PathBuf,
+    pub opencode_db: PathBuf,
+    pub codex_home: PathBuf,
+    pub grok_home: PathBuf,
+    pub zcode_db: PathBuf,
 }
 
 impl SourcePaths {
     /// Resolve store locations from env overrides or HOME defaults.
     pub fn resolve() -> Self {
         let home = std::env::var("HOME").unwrap_or_default();
-        let env_path = |key: &str, default: std::path::PathBuf| -> std::path::PathBuf {
+        let env_path = |key: &str, default: PathBuf| -> PathBuf {
             std::env::var(key)
                 .ok()
                 .filter(|v| !v.is_empty())
-                .map(std::path::PathBuf::from)
-                .unwrap_or(default)
+                .map_or(default, PathBuf::from)
         };
-        SourcePaths {
+        Self {
             opencode_db: env_path(
                 "MEMPALACE_OPENCODE_DB",
-                std::path::PathBuf::from(format!("{home}/.local/share/opencode/opencode.db")),
+                PathBuf::from(format!("{home}/.local/share/opencode/opencode.db")),
             ),
             codex_home: env_path(
                 "MEMPALACE_CODEX_HOME",
-                std::path::PathBuf::from(format!("{home}/.codex")),
+                PathBuf::from(format!("{home}/.codex")),
             ),
             grok_home: env_path(
                 "MEMPALACE_GROK_HOME",
-                std::path::PathBuf::from(format!("{home}/.grok")),
+                PathBuf::from(format!("{home}/.grok")),
             ),
             zcode_db: env_path(
                 "MEMPALACE_ZCODE_DB",
-                std::path::PathBuf::from(format!("{home}/.zcode/cli/db/db.sqlite")),
+                PathBuf::from(format!("{home}/.zcode/cli/db/db.sqlite")),
             ),
         }
     }
 
-    fn exists(&self, source: &str) -> bool {
+    fn exists(&self, source: SessionSource) -> bool {
         match source {
-            "opencode" => self.opencode_db.is_file(),
-            "codex" => self.codex_home.join("sessions").is_dir(),
-            "grok" => self.grok_home.join("sessions").is_dir(),
-            "zcode" => self.zcode_db.is_file(),
-            _ => false,
+            SessionSource::Auto => false,
+            SessionSource::OpenCode => self.opencode_db.is_file(),
+            SessionSource::Codex => self.codex_home.join("sessions").is_dir(),
+            SessionSource::Grok => self.grok_home.join("sessions").is_dir(),
+            SessionSource::Zcode => self.zcode_db.is_file(),
         }
     }
 }
@@ -591,41 +780,58 @@ pub fn import_one(
     embedder: Option<&Embedder>,
     full: bool,
 ) -> Result<(String, usize)> {
-    if !SOURCE_NAMES.contains(&source) {
+    let parsed = SessionSource::parse(source)?;
+    import_source(db, parsed, paths, embedder, full)
+}
+
+fn import_source(
+    db: &Database,
+    source: SessionSource,
+    paths: &SourcePaths,
+    embedder: Option<&Embedder>,
+    full: bool,
+) -> Result<(String, usize)> {
+    if source == SessionSource::Auto {
         anyhow::bail!(
-            "InvalidSource: unknown session source '{source}' (expected one of: {})",
+            "InvalidSource: 'auto' is not a concrete source (expected one of: {})",
             SOURCE_NAMES.join(", ")
         );
     }
+    let name = source.as_str();
     if !paths.exists(source) {
-        anyhow::bail!("SourceNotFound: no '{source}' session store found on this machine");
+        anyhow::bail!("SourceNotFound: no '{name}' session store found on this machine");
     }
     let n = match source {
-        "opencode" => import_sessions(db, &paths.opencode_db.to_string_lossy(), embedder, full)?,
-        "codex" => import_codex(db, &paths.codex_home, embedder, full)?,
-        "grok" => import_grok(db, &paths.grok_home, embedder, full)?,
-        "zcode" => import_zcode(db, &paths.zcode_db.to_string_lossy(), embedder, full)?,
-        _ => unreachable!(),
+        SessionSource::Auto => unreachable!("handled above"),
+        SessionSource::OpenCode => {
+            import_sessions(db, &paths.opencode_db.to_string_lossy(), embedder, full)?
+        }
+        SessionSource::Codex => import_codex(db, &paths.codex_home, embedder, full)?,
+        SessionSource::Grok => import_grok(db, &paths.grok_home, embedder, full)?,
+        SessionSource::Zcode => {
+            import_zcode(db, &paths.zcode_db.to_string_lossy(), embedder, full)?
+        }
     };
-    Ok((source.to_string(), n))
+    Ok((name.to_string(), n))
 }
 
 /// Import from every store that exists. Missing stores are silently
 /// skipped (auto mode must never fail just because a tool isn't installed).
-/// Returns per-source imported counts in SOURCE_NAMES order.
+/// Returns per-source imported counts in `SOURCE_NAMES` order.
+#[allow(clippy::unnecessary_wraps)] // Public signature returns Result for caller compatibility with main.rs/mcp.rs.
 pub fn import_auto(
     db: &Database,
     paths: &SourcePaths,
     embedder: Option<&Embedder>,
     full: bool,
-) -> Result<Vec<(String, usize)>> {
+) -> Result<ImportCounts> {
     let mut results = Vec::new();
-    for source in SOURCE_NAMES {
+    for source in SessionSource::CONCRETE {
         if paths.exists(source) {
             // A broken individual store shouldn't sink the whole auto run.
-            match import_one(db, source, paths, embedder, full) {
+            match import_source(db, source, paths, embedder, full) {
                 Ok((name, n)) => results.push((name, n)),
-                Err(e) => log!("warn", "import from {source} failed: {e}"),
+                Err(e) => log!("warn", "import from {} failed: {e}", source.as_str()),
             }
         }
     }
@@ -635,31 +841,28 @@ pub fn import_auto(
 /// Validate/normalize an `index-sessions --source` CLI value.
 /// Absent flag means "auto".
 pub fn normalize_source_arg(raw: Option<&str>) -> Result<String> {
-    match raw.unwrap_or("auto") {
-        s if SOURCE_NAMES.contains(&s) || s == "auto" => Ok(s.to_string()),
-        other => Err(anyhow::anyhow!(
-            "InvalidSource: unknown session source '{other}' (expected one of: auto, {})",
-            SOURCE_NAMES.join(", ")
-        )),
-    }
+    SessionSource::parse(raw.unwrap_or("auto")).map(|s| s.as_str().to_string())
+}
+
+struct SessionRow {
+    id: String,
+    title: String,
+    directory: String,
+    time_updated: i64,
+}
+
+#[derive(Deserialize)]
+struct TextPart {
+    text: Option<String>,
 }
 
 /// Collect normalized sessions from an OpenCode/Zcode-style schema
 /// (`session` + `message` + `part` tables, JSON `data` columns).
 fn collect_opencode_style(conn: &Connection) -> Result<Vec<RawSession>> {
     let max_chars = session_max_chars();
-
     let mut stmt = conn.prepare(
         "SELECT id, title, directory, time_updated FROM session ORDER BY time_updated DESC",
     )?;
-
-    struct SessionRow {
-        id: String,
-        title: String,
-        directory: String,
-        time_updated: i64,
-    }
-
     let sessions: Vec<SessionRow> = stmt
         .query_map([], |row| {
             Ok(SessionRow {
@@ -671,88 +874,45 @@ fn collect_opencode_style(conn: &Connection) -> Result<Vec<RawSession>> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
-    let mut out = Vec::with_capacity(sessions.len());
-    for session in &sessions {
-        let ts_line = format!("Date: {}", millis_to_dt(session.time_updated));
-        let title_line = if session.title.is_empty() {
-            format!("Session: {}", &session.id[..session.id.len().min(16)])
-        } else {
-            format!("Session: {}", session.title)
-        };
-
-        let dir_line = if session.directory.is_empty() {
-            String::new()
-        } else {
-            format!("Directory: {}", session.directory)
-        };
-
-        let tool_line = collect_tool_names(conn, &session.id);
-        let first_msg = collect_first_user_message(conn, &session.id);
-        let summary = session_summary(conn, &session.id);
-        let text_parts = collect_assistant_text(conn, &session.id, max_chars);
-
-        let mut content = String::new();
-        content.push_str(&title_line);
-        content.push('\n');
-        content.push_str(&ts_line);
-        if !dir_line.is_empty() {
-            content.push('\n');
-            content.push_str(&dir_line);
-        }
-        if !tool_line.is_empty() {
-            content.push('\n');
-            content.push_str(&tool_line);
-        }
-        if let Some(ref msg) = first_msg {
-            content.push('\n');
-            content.push_str(msg);
-        }
-        if !summary.is_empty() {
-            content.push('\n');
-            content.push_str(&summary);
-        }
-        if !text_parts.is_empty() {
-            content.push('\n');
-            content.push_str(&text_parts);
-        }
-
-        out.push(RawSession {
-            id: session.id.clone(),
-            title: session.title.clone(),
-            updated_at_ms: session.time_updated,
-            content,
-        });
-    }
-    Ok(out)
+    Ok(sessions
+        .into_iter()
+        .map(|row| build_opencode_session(conn, row, max_chars))
+        .collect())
 }
 
-/// Convert millisecond unix timestamp to "YYYY-MM-DD HH:MM:SS"
-fn millis_to_dt(millis: i64) -> String {
-    let secs = millis / 1000;
-    let days = secs / 86400;
-    // Simple conversion: days since epoch
-    let year = 1970 + (days as f64 / 365.25) as i32;
-    let day_of_year = days - ((year - 1970) as i64 * 365 + ((year - 1969) / 4) as i64);
-    let month_days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    let mut month = 1;
-    let mut remaining = day_of_year;
-    for (i, md) in month_days.iter().enumerate() {
-        let mdays = if i == 1 && year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
-            29
-        } else {
-            *md
-        } as i64;
-        if remaining < mdays {
-            month = i + 1;
-            break;
-        }
-        remaining -= mdays;
-        month = i + 1;
+fn build_opencode_session(conn: &Connection, session: SessionRow, max_chars: usize) -> RawSession {
+    let tool_line = collect_tool_names(conn, &session.id);
+    let first_msg = collect_first_user_message(conn, &session.id);
+    let summary = session_summary(conn, &session.id);
+    let body = collect_assistant_text(conn, &session.id, max_chars);
+
+    let content = format_session_content(&SessionDraft {
+        id: &session.id,
+        title: &session.title,
+        updated_at_ms: session.time_updated,
+        cwd: &session.directory,
+        tool_line: &tool_line,
+        first_user: first_msg.as_deref(),
+        summary: &summary,
+        body: &body,
+    });
+
+    RawSession {
+        id: session.id,
+        title: session.title,
+        updated_at_ms: session.time_updated,
+        content,
     }
-    let day = remaining + 1;
-    let time = secs % 86400;
-    let hour = time / 3600;
-    let min = (time % 3600) / 60;
+}
+
+/// Convert millisecond unix timestamp to "YYYY-MM-DD HH:MM:SS".
+fn millis_to_dt(millis: i64) -> String {
+    let secs = millis.div_euclid(1_000);
+    let days = secs.div_euclid(86_400);
+    let time = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = time / 3_600;
+    let min = (time % 3_600) / 60;
     let sec = time % 60;
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}")
 }
@@ -789,7 +949,7 @@ fn collect_tool_names(conn: &Connection, session_id: &str) -> String {
     format!("Used tools: {}", names.join(", "))
 }
 
-/// Get the first user message for session context.
+/// Get the first user message text for session context.
 fn collect_first_user_message(conn: &Connection, session_id: &str) -> Option<String> {
     let sql = "SELECT p.data FROM part p
                JOIN message m ON p.message_id = m.id
@@ -804,15 +964,9 @@ fn collect_first_user_message(conn: &Connection, session_id: &str) -> Option<Str
         .and_then(|mut s| s.query_row(params![session_id], |r| r.get(0)).ok());
 
     data.and_then(|part_json| {
-        let v = serde_json::from_str::<serde_json::Value>(&part_json).ok()?;
-        let text = v.get("text")?.as_str()?;
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            let truncated: String = trimmed.chars().take(200).collect();
-            Some(format!("First message: {truncated}"))
-        }
+        let part: TextPart = serde_json::from_str(&part_json).ok()?;
+        let trimmed = part.text?.trim().to_string();
+        (!trimmed.is_empty()).then_some(trimmed)
     })
 }
 
@@ -851,7 +1005,7 @@ fn collect_assistant_text(conn: &Connection, session_id: &str, max_chars: usize)
         Ok(mut stmt) => stmt
             .query_map(params![session_id], |r| r.get::<_, String>(0))
             .ok()
-            .map(|iter| iter.filter_map(|r| r.ok()).collect())
+            .map(|iter| iter.filter_map(Result::ok).collect())
             .unwrap_or_default(),
         Err(e) => {
             log!("warn", "prepare failed for session {session_id}: {e}");
@@ -862,14 +1016,9 @@ fn collect_assistant_text(conn: &Connection, session_id: &str, max_chars: usize)
     let texts: Vec<String> = all_parts
         .iter()
         .filter_map(|part_json| {
-            let v = serde_json::from_str::<serde_json::Value>(part_json).ok()?;
-            let t = v.get("text").and_then(|t| t.as_str())?;
-            let trimmed = t.trim();
-            if !trimmed.is_empty() {
-                Some(trimmed.to_string())
-            } else {
-                None
-            }
+            let part: TextPart = serde_json::from_str(part_json).ok()?;
+            let trimmed = part.text?.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
         })
         .collect();
 
@@ -910,12 +1059,8 @@ pub(crate) fn head_tail_texts(texts: &[String], max_chars: usize) -> String {
         tail.insert_str(0, &chunk);
     }
 
-    if head.len() + tail.len() <= max_chars {
-        if tail.trim() == head.trim() || tail.is_empty() {
-            head
-        } else {
-            format!("{head}\n...\n{tail}")
-        }
+    if head.len() + tail.len() <= max_chars && (tail.trim() == head.trim() || tail.is_empty()) {
+        head
     } else {
         format!("{head}\n...\n{tail}")
     }
@@ -927,12 +1072,10 @@ pub(crate) fn slugify(s: &str) -> String {
         .map(|c| match c {
             'a'..='z' | '0'..='9' => c,
             'A'..='Z' => c.to_ascii_lowercase(),
-            ' ' | '-' | '_' | '/' | '.' => '-',
             _ => '-',
         })
         .collect();
 
-    // Collapse multiple dashes, trim
     let mut result = String::new();
     let mut last_dash = true;
     for c in slug.chars() {
@@ -946,7 +1089,7 @@ pub(crate) fn slugify(s: &str) -> String {
             last_dash = false;
         }
     }
-    let result = result.trim_matches('-').to_string();
+    let result = result.trim_matches('-');
     if result.is_empty() {
         "session".to_string()
     } else {
@@ -1058,20 +1201,17 @@ mod tests {
             1_770_000_000_000,
             "hello world",
         )];
-        let n1 = import_raw_sessions(
-            &db,
-            "test_src",
-            "testwing",
-            "tw_",
-            sessions.clone(),
-            None,
-            false,
-        )
-        .unwrap();
+        let cfg = ImportConfig {
+            source_key: "test_src",
+            wing: "testwing",
+            id_prefix: "tw_",
+            full: false,
+        };
+        let n1 = import_raw_sessions(&db, &cfg, sessions.clone(), None).unwrap();
         assert_eq!(n1, 1);
         // Re-import identical content → skipped, not counted again.
-        let n2 =
-            import_raw_sessions(&db, "test_src", "testwing", "tw_", sessions, None, true).unwrap();
+        let full_cfg = ImportConfig { full: true, ..cfg };
+        let n2 = import_raw_sessions(&db, &full_cfg, sessions, None).unwrap();
         assert_eq!(n2, 0);
         // Changed content with same stable ID → re-imported (updated), still one drawer.
         let changed = vec![raw(
@@ -1080,8 +1220,7 @@ mod tests {
             1_770_000_001_000,
             "changed body",
         )];
-        let n3 =
-            import_raw_sessions(&db, "test_src", "testwing", "tw_", changed, None, true).unwrap();
+        let n3 = import_raw_sessions(&db, &full_cfg, changed, None).unwrap();
         assert_eq!(n3, 1);
         assert_eq!(db.get_drawer_count(), 1);
         assert!(db.get_drawer_content("tw_abc123").unwrap().is_some());
@@ -1090,12 +1229,18 @@ mod tests {
     #[test]
     fn test_import_pipeline_updates_sync_state_to_max_ts() {
         let (_dir, db) = test_db();
+        let cfg = ImportConfig {
+            source_key: "sync_src",
+            wing: "w",
+            id_prefix: "p_",
+            full: false,
+        };
         let sessions = vec![
             raw("a", "A", 1_000, "content a"),
             raw("b", "B", 5_000, "content b"),
             raw("c", "C", 3_000, "content c"),
         ];
-        import_raw_sessions(&db, "sync_src", "w", "p_", sessions, None, false).unwrap();
+        import_raw_sessions(&db, &cfg, sessions, None).unwrap();
         assert_eq!(db.get_sync_state("sync_src"), 5_000);
 
         // Incremental run: only sessions strictly newer than cutoff are imported.
@@ -1103,7 +1248,7 @@ mod tests {
             raw("d", "D", 5_000, "content d2"),
             raw("e", "E", 9_000, "content e"),
         ];
-        let n = import_raw_sessions(&db, "sync_src", "w", "p_", newer, None, false).unwrap();
+        let n = import_raw_sessions(&db, &cfg, newer, None).unwrap();
         assert_eq!(n, 1); // only "e" (d is at/below cutoff)
         assert_eq!(db.get_sync_state("sync_src"), 9_000);
     }
@@ -1250,7 +1395,7 @@ mod tests {
             &[r#"{"id":"11111111-2222-3333-4444-555555555555","thread_name":"Fix login bug","updated_at":"2026-08-01T10:05:00.000000Z"}"#.to_string()],
         );
 
-        let sessions = collect_codex_sessions(home).unwrap();
+        let sessions = collect_codex_sessions(home);
         assert_eq!(sessions.len(), 1);
         let s = &sessions[0];
         assert_eq!(s.id, "11111111-2222-3333-4444-555555555555");
@@ -1284,7 +1429,7 @@ mod tests {
                 msg_line("user", "still works", "2026-08-01T09:00:10.000Z"),
             ],
         );
-        let sessions = collect_codex_sessions(home).unwrap();
+        let sessions = collect_codex_sessions(home);
         assert_eq!(sessions.len(), 1);
         assert!(sessions[0].content.contains("still works"));
     }
@@ -1316,7 +1461,7 @@ mod tests {
                 msg_line("user", "real question", "2026-08-01T10:00:03.000Z"),
             ],
         );
-        let sessions = collect_codex_sessions(home).unwrap();
+        let sessions = collect_codex_sessions(home);
         assert_eq!(sessions.len(), 1);
         assert!(!sessions[0].content.contains("BOILERPLATE"));
         assert!(sessions[0].content.contains("real question"));
@@ -1393,8 +1538,6 @@ mod tests {
 
     // ── Grok Build adapter tests (26.3) ────────────────────────────────────────
 
-    use std::fmt::Write as _;
-
     /// Create a fake ~/.grok/sessions/<encoded-cwd>/<uuid>/ session dir.
     fn make_grok_session(
         grok_home: &std::path::Path,
@@ -1446,7 +1589,7 @@ mod tests {
                 ),
             ],
         );
-        let sessions = collect_grok_sessions(&home).unwrap();
+        let sessions = collect_grok_sessions(&home);
         assert_eq!(sessions.len(), 1);
         let s = &sessions[0];
         assert_eq!(s.id, "019fe159-db8e-7f82-a5cc-c7c1ba2786c9");
@@ -1470,7 +1613,7 @@ mod tests {
                 grok_chat("assistant", serde_json::json!("plain string answer")),
             ],
         );
-        let sessions = collect_grok_sessions(&home).unwrap();
+        let sessions = collect_grok_sessions(&home);
         assert_eq!(sessions.len(), 1);
         assert!(sessions[0].content.contains("plain string answer"));
         assert!(sessions[0].content.contains("plain string question"));
@@ -1492,7 +1635,7 @@ mod tests {
                 grok_chat("user", serde_json::json!("visible question")),
             ],
         );
-        let sessions = collect_grok_sessions(&home).unwrap();
+        let sessions = collect_grok_sessions(&home);
         assert_eq!(sessions.len(), 1);
         assert!(!sessions[0].content.contains("BOILERPLATE"));
         assert!(sessions[0].content.contains("visible question"));
@@ -1508,7 +1651,7 @@ mod tests {
             &grok_summary("cccc0000-0000-0000-0000-000000000003", 0),
             &[],
         );
-        let sessions = collect_grok_sessions(&home).unwrap();
+        let sessions = collect_grok_sessions(&home);
         assert!(sessions.is_empty());
     }
 
@@ -1637,8 +1780,6 @@ mod tests {
     }
 
     // ── Multi-source routing tests (26.5) ──────────────────────────────────────
-
-    use std::path::PathBuf;
 
     fn fixture_paths(tmp: &tempfile::TempDir, with_stores: &[&str]) -> SourcePaths {
         let root = tmp.path();
@@ -1775,5 +1916,186 @@ mod tests {
         }
         let err = normalize_source_arg(Some("claude")).unwrap_err();
         assert!(err.to_string().contains("InvalidSource"), "got: {err}");
+    }
+
+    // ── Track 32A TDD tests ────────────────────────────────────────────────────
+
+    #[test]
+    fn codex_response_item_messages_parsed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home_s = make_codex_home(tmp.path());
+        let home = std::path::Path::new(&home_s);
+
+        // Rollout 1: newer Codex response_item (input_text, output_text, text)
+        // plus duplicate event_msg records and excluded developer/system roles.
+        write_rollout(
+            home,
+            "rollout-2026-08-01T10-00-00-aaaa0001-0000-0000-0000-000000000001.jsonl",
+            &[
+                meta_line(
+                    "aaaa0001-0000-0000-0000-000000000001",
+                    "/proj/codex-new",
+                    "2026-08-01T10:00:00.000Z",
+                ),
+                msg_line(
+                    "developer",
+                    "DEVELOPER_SECRET_PROMPT",
+                    "2026-08-01T10:00:01.000Z",
+                ),
+                msg_line(
+                    "system",
+                    "SYSTEM_SECRET_PROMPT",
+                    "2026-08-01T10:00:02.000Z",
+                ),
+                r#"{"timestamp":"2026-08-01T10:00:03.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"refactor parser"}]}}"#.to_string(),
+                r#"{"timestamp":"2026-08-01T10:00:04.000Z","type":"event_msg","payload":{"type":"user_message","message":"refactor parser"}}"#.to_string(),
+                r#"{"timestamp":"2026-08-01T10:00:05.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Replaced Value traversal."},{"type":"text","text":"All tests pass."}]}}"#.to_string(),
+                r#"{"timestamp":"2026-08-01T10:00:06.000Z","type":"event_msg","payload":{"type":"agent_message","message":"Replaced Value traversal."}}"#.to_string(),
+            ],
+        );
+
+        // Rollout 2: legacy event_msg-only rollout still parses cleanly.
+        write_rollout(
+            home,
+            "rollout-2026-08-01T11-00-00-bbbb0002-0000-0000-0000-000000000002.jsonl",
+            &[
+                meta_line(
+                    "bbbb0002-0000-0000-0000-000000000002",
+                    "/proj/codex-legacy",
+                    "2026-08-01T11:00:00.000Z",
+                ),
+                r#"{"timestamp":"2026-08-01T11:00:01.000Z","type":"event_msg","payload":{"type":"user_message","message":"legacy question"}}"#.to_string(),
+                r#"{"timestamp":"2026-08-01T11:00:02.000Z","type":"event_msg","payload":{"type":"agent_message","message":"legacy answer"}}"#.to_string(),
+            ],
+        );
+
+        let sessions = collect_codex_sessions(home);
+        assert_eq!(sessions.len(), 2);
+
+        let s1 = sessions
+            .iter()
+            .find(|s| s.id == "aaaa0001-0000-0000-0000-000000000001")
+            .unwrap();
+        assert!(!s1.content.contains("DEVELOPER_SECRET_PROMPT"));
+        assert!(!s1.content.contains("SYSTEM_SECRET_PROMPT"));
+        assert!(s1.content.contains("First message: refactor parser"));
+        assert!(s1.content.contains("Replaced Value traversal."));
+        assert!(s1.content.contains("All tests pass."));
+        assert_eq!(
+            s1.content.matches("Replaced Value traversal.").count(),
+            1,
+            "response_item and event_msg must not duplicate text"
+        );
+
+        let s2 = sessions
+            .iter()
+            .find(|s| s.id == "bbbb0002-0000-0000-0000-000000000002")
+            .unwrap();
+        assert!(s2.content.contains("First message: legacy question"));
+        assert!(s2.content.contains("legacy answer"));
+    }
+
+    #[test]
+    fn worktree_path_collapses_to_parent_wing() {
+        assert_eq!(
+            normalize_worktree_path("/Users/vds/proj/.worktrees/feat-a"),
+            "/Users/vds/proj"
+        );
+        assert_eq!(
+            normalize_worktree_path("/Users/vds/proj/.claude/worktrees/agent-1"),
+            "/Users/vds/proj"
+        );
+        assert_eq!(
+            normalize_worktree_path("/Users/vds/proj/.claude/worktrees/agent-1/src"),
+            "/Users/vds/proj"
+        );
+        assert_eq!(
+            normalize_worktree_path("/Users/vds/proj"),
+            "/Users/vds/proj"
+        );
+
+        // End-to-end: Codex rollout with worktree cwd collapses Directory line.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home_s = make_codex_home(tmp.path());
+        let home = std::path::Path::new(&home_s);
+        write_rollout(
+            home,
+            "rollout-2026-08-01T10-00-00-cccc0003-0000-0000-0000-000000000003.jsonl",
+            &[
+                meta_line(
+                    "cccc0003-0000-0000-0000-000000000003",
+                    "/Users/vds/mempalace/.claude/worktrees/track-32a",
+                    "2026-08-01T10:00:00.000Z",
+                ),
+                msg_line("user", "worktree test", "2026-08-01T10:00:01.000Z"),
+            ],
+        );
+        let codex = collect_codex_sessions(home);
+        assert_eq!(codex.len(), 1);
+        assert!(codex[0]
+            .content
+            .contains("Directory: /Users/vds/mempalace\n"));
+        assert!(!codex[0].content.contains(".claude/worktrees"));
+
+        // End-to-end: Zcode/OpenCode session with .worktrees directory collapses.
+        let db_path = make_session_db(tmp.path(), "wt-zcode.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            insert_session(
+                &conn,
+                "wt-1",
+                "Worktree Session",
+                "/Users/vds/mempalace/.worktrees/branch-1",
+                1_000,
+                "hi",
+                &["hello"],
+            );
+        }
+        let zc = collect_zcode_sessions(&db_path).unwrap();
+        assert_eq!(zc.len(), 1);
+        assert!(zc[0].content.contains("Directory: /Users/vds/mempalace\n"));
+        assert!(!zc[0].content.contains(".worktrees"));
+    }
+
+    #[test]
+    fn session_source_enum_routing() {
+        assert_eq!(SessionSource::parse("auto").unwrap(), SessionSource::Auto);
+        assert_eq!(
+            SessionSource::parse("opencode").unwrap(),
+            SessionSource::OpenCode
+        );
+        assert_eq!(SessionSource::parse("codex").unwrap(), SessionSource::Codex);
+        assert_eq!(SessionSource::parse("grok").unwrap(), SessionSource::Grok);
+        assert_eq!(SessionSource::parse("zcode").unwrap(), SessionSource::Zcode);
+        assert!(SessionSource::parse("unknown")
+            .unwrap_err()
+            .to_string()
+            .contains("InvalidSource"));
+
+        // Serde lowercase round-trip.
+        for src in [
+            SessionSource::Auto,
+            SessionSource::OpenCode,
+            SessionSource::Codex,
+            SessionSource::Grok,
+            SessionSource::Zcode,
+        ] {
+            let json = serde_json::to_string(&src).unwrap();
+            assert_eq!(json, format!("\"{}\"", src.as_str()));
+            let back: SessionSource = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, src);
+        }
+
+        // Exhaustive routing via import_one rejects "auto" and routes all concrete sources.
+        let (_dir, db) = test_db();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = fixture_paths(&tmp, &["codex"]);
+        assert!(import_one(&db, "auto", &paths, None, false)
+            .unwrap_err()
+            .to_string()
+            .contains("InvalidSource"));
+        let (name, count) = import_one(&db, "codex", &paths, None, true).unwrap();
+        assert_eq!(name, "codex");
+        assert_eq!(count, 1);
     }
 }
